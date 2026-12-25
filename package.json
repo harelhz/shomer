@@ -40,6 +40,7 @@
     "test:e2e": "vitest run --config vitest.e2e.config.ts",
     "check": "npm run typecheck && npm run lint && npm test",
     "screenshots": "tsx scripts/screenshots.ts",
+    "store-images": "tsx scripts/store-images.ts",
     "build:reproducible": "tsx scripts/compile-lists.ts --offline && tsx scripts/build.ts && tsx scripts/package.ts"
   },
   "devDependencies": {
