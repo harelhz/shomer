@@ -14,6 +14,7 @@ import {
   type ResourceType,
 } from '../dnr-types';
 import { PRIORITY } from '../constants';
+import { ENTITY_SUFFIXES } from '../../data/entity-suffixes';
 import { toAscii } from '../psl';
 import type { HostsEntry, NetworkFilter, NetworkTypeToken } from './parser';
 import { resolveRedirectResource } from './resources';
@@ -27,10 +28,20 @@ export type ConvertResult =
 export interface ConvertOptions {
   /** Added to every priority; used to lift "My filters" above the lists. */
   priorityOffset?: number;
+  /** Whether some filter blocks what a pattern matches; decides if `$redirect-rule` applies. */
+  isBlocked?: (pattern: string) => boolean;
+  /**
+   * The most common blocked hosts. `*$script,redirect-rule=noopjs,domain=…`
+   * covers whatever is blocked on a site, which can only be approximated.
+   */
+  commonBlockedHosts?: readonly string[];
+  /** Whether the target browser accepts a regular expression. Defaults to a rough check. */
+  isRegexSupported?: (source: string, caseSensitive: boolean) => boolean;
 }
 
 const DOMAIN_RE = /^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)*$/;
-const PURE_DOMAIN_PATTERN_RE = /^\|\|([a-z0-9_.-]+)\^?\|?$/i;
+/** Without the `^`, `||ads.google.` also matches `ads.google.de`. */
+const PURE_DOMAIN_PATTERN_RE = /^\|\|([a-z0-9_.-]+)\^\|?$/i;
 const DEFAULT_REMOVEPARAM_TYPES: ResourceType[] = ['main_frame', 'sub_frame', 'xmlhttprequest'];
 
 function normalizeDomain(d: string): string | null {
@@ -39,18 +50,21 @@ function normalizeDomain(d: string): string | null {
 }
 
 /**
- * Normalises a list of domains. Entities (`example.*`) cannot be expressed in
- * DNR and are dropped; the caller decides whether that makes the filter unsafe.
+ * Normalises a list of domains. DNR has no equivalent of entities
+ * (`example.*`), so they're expanded with the most common public suffixes.
  */
-function normalizeDomains(list: string[]): { domains: string[]; dropped: number } {
+function normalizeDomains(list: string[]): string[] {
   const out = new Set<string>();
-  let dropped = 0;
   for (const d of list) {
+    if (d.endsWith('.*')) {
+      const base = normalizeDomain(d.slice(0, -2));
+      if (base) for (const suffix of ENTITY_SUFFIXES) out.add(`${base}.${suffix}`);
+      continue;
+    }
     const n = normalizeDomain(d);
     if (n) out.add(n);
-    else dropped++;
   }
-  return { domains: [...out], dropped };
+  return [...out];
 }
 
 /**
@@ -95,19 +109,31 @@ export function convertNetworkFilter(f: NetworkFilter, options: ConvertOptions =
   const offset = options.priorityOffset ?? 0;
   const isDocumentException = f.exception && f.types?.includes('document') === true;
 
-  if (f.redirectRule) return { ok: false, reason: 'redirect-rule' };
+  if (f.redirectRule) {
+    // "If something else blocks this request, redirect it instead." DNR can't
+    // chain rules like that, so resolve the condition now.
+    const matchesAnything = f.pattern === '' || f.pattern === '*';
+    if (matchesAnything && f.to.include.length === 0 && options.commonBlockedHosts?.length) {
+      f = { ...f, to: { ...f.to, include: [...options.commonBlockedHosts] } };
+    } else if (matchesAnything || !options.isBlocked?.(f.pattern)) return { ok: false, reason: 'redirect-rule' };
+    if (f.exception) return { ok: false, reason: 'redirect-rule' };
+    if (!f.redirect || !resolveRedirectResource(f.redirect)) return { ok: false, reason: 'redirect-resource' };
+  }
   if (f.genericblock) return { ok: false, reason: 'genericblock' };
   if ((f.elemhide || f.generichide || f.specifichide) && !isDocumentException) {
     // Pure cosmetic exception; handled by the cosmetic compiler.
     return f.types === null ? { ok: 'cosmetic' } : { ok: false, reason: 'mixed-cosmetic-exception' };
   }
   if (f.exception && f.removeparam !== null) return { ok: false, reason: 'removeparam-exception' };
+  const headers = f.csp !== null || f.permissions !== null;
+  if (f.exception && headers) return { ok: false, reason: 'header-exception' };
 
   const condition: DnrCondition = {};
 
   /* --- URL pattern ------------------------------------------------------ */
   if (f.regex !== null) {
-    if (!isRe2Compatible(f.regex)) return { ok: false, reason: 'regex-unsupported' };
+    const supported = options.isRegexSupported ?? isRe2Compatible;
+    if (!supported(f.regex, f.matchCase)) return { ok: false, reason: 'regex-unsupported' };
     condition.regexFilter = f.regex;
   } else {
     const pure = PURE_DOMAIN_PATTERN_RE.exec(f.pattern);
@@ -134,24 +160,23 @@ export function convertNetworkFilter(f: NetworkFilter, options: ConvertOptions =
   else if (f.party === 'first') condition.domainType = 'firstParty';
 
   if (f.domains.include.length > 0) {
-    const { domains } = normalizeDomains(f.domains.include);
-    // If every domain was an entity we'd turn a site-specific filter into a
-    // global one. Skip it instead.
-    if (domains.length === 0) return { ok: false, reason: 'entity-domains' };
+    const domains = normalizeDomains(f.domains.include);
+    // Without any usable domain, a site-specific filter would become global.
+    if (domains.length === 0) return { ok: false, reason: 'invalid-domains' };
     condition.initiatorDomains = domains;
   }
   if (f.domains.exclude.length > 0) {
-    const { domains } = normalizeDomains(f.domains.exclude);
+    const domains = normalizeDomains(f.domains.exclude);
     if (domains.length > 0) condition.excludedInitiatorDomains = domains;
   }
   if (f.to.include.length > 0) {
-    const { domains } = normalizeDomains(f.to.include);
-    if (domains.length === 0) return { ok: false, reason: 'entity-domains' };
+    const domains = normalizeDomains(f.to.include);
+    if (domains.length === 0) return { ok: false, reason: 'invalid-domains' };
     condition.requestDomains = [...(condition.requestDomains ?? []), ...domains];
   }
   const excludedRequest = [...f.to.exclude, ...f.denyallow];
   if (excludedRequest.length > 0) {
-    const { domains } = normalizeDomains(excludedRequest);
+    const domains = normalizeDomains(excludedRequest);
     if (domains.length > 0) condition.excludedRequestDomains = domains;
   }
 
@@ -162,7 +187,9 @@ export function convertNetworkFilter(f: NetworkFilter, options: ConvertOptions =
   /* --- Resource types ------------------------------------------------------ */
   if (f.types !== null) {
     const types = expandTypes(f.types).filter((t) => !f.excludedTypes.includes(t));
-    if (types.length === 0) return { ok: false, reason: 'no-resource-types' };
+    if (types.length === 0) {
+      return { ok: false, reason: f.types.includes('popup') ? 'popup' : 'no-resource-types' };
+    }
     condition.resourceTypes = types;
   } else if (f.excludedTypes.length > 0) {
     // With only exclusions, DNR would also match main_frame; ABP never does.
@@ -179,6 +206,16 @@ export function convertNetworkFilter(f: NetworkFilter, options: ConvertOptions =
     } else {
       rule = { priority: priorityFor(f, 'allow', offset), action: { type: 'allow' }, condition };
     }
+  } else if (headers) {
+    condition.resourceTypes ??= ['main_frame', 'sub_frame'];
+    delete condition.excludedResourceTypes;
+    const [header, value] = f.csp !== null ? ['content-security-policy', f.csp] : ['permissions-policy', f.permissions];
+    if (!value) return { ok: false, reason: 'empty-header' };
+    rule = {
+      priority: priorityFor(f, 'block', offset),
+      action: { type: 'modifyHeaders', responseHeaders: [{ header: header ?? '', operation: 'append', value }] },
+      condition,
+    };
   } else if (f.removeparam !== null) {
     const param = f.removeparam;
     if (param.startsWith('/') || param.includes('|') || param.includes('*')) {

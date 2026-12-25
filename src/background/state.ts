@@ -7,7 +7,7 @@
  */
 import type { GlobalStats } from '../shared/messages';
 import { createPublicSuffixList } from '../shared/psl';
-import { sanitizeSettings, type Settings } from '../shared/settings';
+import { browserLocale, sanitizeSettings, type Settings } from '../shared/settings';
 import { debounce } from '../shared/util';
 import { PSL_TEXT } from '../generated/psl';
 import { pruneDb, sanitizeTrackerDb, type TrackerDb } from './tracker-logic';
@@ -26,7 +26,7 @@ let loading: Promise<void> | null = null;
 export function ready(): Promise<void> {
   loading ??= (async () => {
     const stored = await chrome.storage.local.get(['settings', 'trackers', 'stats']);
-    state.settings = sanitizeSettings(stored.settings);
+    state.settings = sanitizeSettings(stored.settings, browserLocale());
     state.trackers = sanitizeTrackerDb(stored.trackers);
     if (stored.stats && typeof stored.stats === 'object')
       state.stats = { ...state.stats, ...(stored.stats as GlobalStats) };

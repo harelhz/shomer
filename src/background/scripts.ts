@@ -48,46 +48,63 @@ export async function desiredScripts(settings: Settings): Promise<Registration[]
   const enabled = new Set(enabledRulesetIds(settings));
   for (const list of RULESETS) {
     const entry = meta.scriptlets[list.id];
-    if (!entry || !enabled.has(list.id) || entry.matches.length === 0) continue;
-    const module = list.module === 'privacy' ? 'adblock' : list.module;
-    out.push({
-      ...base,
-      id: `scriptlets-${list.id}`,
-      js: [entry.file],
-      matches: entry.matches,
-      excludeMatches: exclude(sitesWithModuleOff(settings, module)),
-    });
+    if (!entry || !enabled.has(list.id)) continue;
+    const excludeMatches = exclude(sitesWithModuleOff(settings, list.module === 'privacy' ? 'adblock' : list.module));
+    const common = { ...base, excludeMatches, matchOriginAsFallback: true };
+    if (entry.exact?.matches.length) {
+      out.push({ ...common, id: `scriptlets-${list.id}`, js: [entry.exact.file], matches: entry.exact.matches });
+    }
+    if (entry.pattern) {
+      out.push({ ...common, id: `scriptlets-${list.id}-patterns`, js: [entry.pattern.file], matches: WEB });
+    }
   }
   return out;
 }
 
-const key = (r: Registration) =>
-  JSON.stringify([r.js, r.matches, r.excludeMatches ?? [], r.world, r.allFrames, r.runAt, r.matchOriginAsFallback]);
+/** The update that turns `current` into `desired`, or null if they are the same. */
+export function difference(current: Registration, desired: Registration): Registration | null {
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const patch = { id: desired.id } as Registration;
+  if (!same(current.js, desired.js)) patch.js = desired.js;
+  if (!same(current.matches, desired.matches)) patch.matches = desired.matches;
+  // An omitted property is left as it was, so clearing exclusions takes an empty list.
+  if (!same(current.excludeMatches ?? [], desired.excludeMatches ?? [])) {
+    patch.excludeMatches = desired.excludeMatches ?? [];
+  }
+  return Object.keys(patch).length > 1 ? patch : null;
+}
 
+/** Older Firefox versions don't know matchOriginAsFallback. */
+function withoutOriginFallback(r: Registration): Registration {
+  const { matchOriginAsFallback: _unused, ...rest } = r;
+  return { ...rest, matchAboutBlank: true } as unknown as Registration;
+}
+
+/**
+ * Brings the registered scripts in line with the settings. Between them they
+ * have tens of thousands of match patterns, and the browser reprocesses all of
+ * them on every call, so changes are made in as few calls as possible.
+ */
 export async function syncScripts(settings: Settings): Promise<void> {
   const desired = await desiredScripts(settings);
   const existing = await chrome.scripting.getRegisteredContentScripts();
-  const desiredById = new Map(desired.map((r) => [r.id, r]));
+  const desiredIds = new Set(desired.map((r) => r.id));
+  const existingById = new Map(existing.map((r) => [r.id, r]));
 
-  const stale = existing.filter((r) => {
-    const d = desiredById.get(r.id);
-    return !d || key(d) !== key({ ...r, matchOriginAsFallback: r.matchOriginAsFallback ?? d.matchOriginAsFallback });
+  const obsolete = existing.filter((r) => !desiredIds.has(r.id)).map((r) => r.id);
+  const added = desired.filter((r) => !existingById.has(r.id));
+  // Only what differs is sent: resending every match pattern takes seconds.
+  const changes = desired.flatMap((r) => {
+    const current = existingById.get(r.id);
+    const patch = current ? difference(current, r) : null;
+    return patch ? [patch] : [];
   });
-  if (stale.length > 0) await chrome.scripting.unregisterContentScripts({ ids: stale.map((r) => r.id) });
 
-  const existingIds = new Set(existing.filter((r) => !stale.includes(r)).map((r) => r.id));
-  const toRegister = desired.filter((r) => !existingIds.has(r.id));
-  for (const reg of toRegister) {
-    try {
-      await chrome.scripting.registerContentScripts([reg]);
-    } catch (error) {
-      // Older Firefox versions don't know matchOriginAsFallback.
-      if (reg.matchOriginAsFallback) {
-        const { matchOriginAsFallback: _unused, ...rest } = reg;
-        await chrome.scripting.registerContentScripts([{ ...rest, matchAboutBlank: true } as unknown as Registration]);
-      } else {
-        throw error;
-      }
-    }
+  if (obsolete.length > 0) await chrome.scripting.unregisterContentScripts({ ids: obsolete });
+  if (changes.length > 0) await chrome.scripting.updateContentScripts(changes);
+  if (added.length > 0) {
+    await chrome.scripting
+      .registerContentScripts(added)
+      .catch(() => chrome.scripting.registerContentScripts(added.map(withoutOriginFallback)));
   }
 }

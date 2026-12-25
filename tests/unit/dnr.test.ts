@@ -83,7 +83,7 @@ describe('convertNetworkFilter', () => {
       type: 'redirect',
       redirect: { extensionPath: '/web_accessible_resources/google-analytics.js' },
     });
-    expect(rule('||g.com/a.mp4$media,redirect=noopmp4-1s').action).toEqual({ type: 'block' });
+    expect(rule('||g.com/a.js$script,redirect=not-a-resource.js').action).toEqual({ type: 'block' });
   });
 
   it('implements removeparam with a query transform', () => {
@@ -102,7 +102,25 @@ describe('convertNetworkFilter', () => {
   });
 
   it('refuses to turn a site-specific filter into a global one', () => {
-    expect(convert('||x.com/ad.js$domain=example.*')).toEqual({ ok: false, reason: 'entity-domains' });
+    expect(convert('||x.com/ad.js$domain=exa(mple.*')).toEqual({ ok: false, reason: 'invalid-domains' });
+  });
+
+  it('expands entities to common public suffixes', () => {
+    const domains = rule('||x.com/ad.js$domain=example.*').condition.initiatorDomains;
+    expect(domains).toEqual(expect.arrayContaining(['example.com', 'example.de', 'example.co.uk']));
+  });
+
+  it('does not mistake an unfinished hostname for a complete one', () => {
+    expect(rule('||ads.google.').condition).toMatchObject({ urlFilter: '||ads.google.' });
+    expect(rule('||ads.test^').condition).toEqual({ requestDomains: ['ads.test'] });
+  });
+
+  it('adds security headers with $csp and $permissions', () => {
+    const r = rule("||x.com^$csp=script-src 'none'");
+    expect(r.action.responseHeaders).toEqual([
+      { header: 'content-security-policy', operation: 'append', value: "script-src 'none'" },
+    ]);
+    expect(r.condition.resourceTypes).toEqual(['main_frame', 'sub_frame']);
   });
 
   it('refuses filters that would match everything', () => {

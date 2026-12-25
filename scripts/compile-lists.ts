@@ -1,34 +1,50 @@
 /**
  * Downloads the filter lists and the Public Suffix List, compiles them, and
- * writes everything the extension needs into build/:
+ * writes everything the extension needs into build/. Lists are compiled once
+ * per browser, because they contain `!#if env_firefox`-style conditions:
  *
- *   build/rulesets/<id>.json             static DNR ruleset
- *   build/rulesets/<id>.cosmetic.json    cosmetic bundle (if any)
- *   build/rulesets/<id>.scriptlets.json  scriptlet bundle (if any; inlined into JS by build.ts)
- *   build/rulesets/meta.json             counts, build time, scriptlet registrations
- *   build/report.json                    what couldn't be converted, and why
- *   src/generated/psl.ts                 the Public Suffix List
+ *   build/<browser>/rulesets/<id>.json             static DNR ruleset
+ *   build/<browser>/rulesets/<id>.cosmetic.json    cosmetic bundle (if any)
+ *   build/<browser>/rulesets/<id>.popups.json      pop-up filters (if any)
+ *   build/<browser>/rulesets/meta.json             counts, build time, scriptlet registrations
+ *   build/<browser>/scriptlets.json                packed scriptlets (inlined into JS by build.ts)
+ *   build/report.json                              what couldn't be converted, and why
+ *   src/generated/psl.ts                           the Public Suffix List
  *
  * Usage: tsx scripts/compile-lists.ts [--offline] [--refresh]
  *   --offline  only use cached downloads
  *   --refresh  ignore the cache age and re-download
  */
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PRIORITY, RULESETS } from '../src/shared/constants';
-import { compileFilterList, type CompileStats } from '../src/shared/filters/compiler';
-import { assignIds } from '../src/shared/filters/dnr';
+import type { BuildMeta } from '../src/background/rulesets';
+import { MAX_REGEX_RULES_PER_RULESET, PRIORITY, RULESETS } from '../src/shared/constants';
+import {
+  collectFacts,
+  compileFilterList,
+  isBlockedIn,
+  type CompileStats,
+  type CompiledList,
+} from '../src/shared/filters/compiler';
+import type { CosmeticBundle } from '../src/shared/filters/cosmetic';
+import { assignIds, pruneSubdomains } from '../src/shared/filters/dnr';
+import { expandIncludes, includedFiles, preprocessorEnv, pruneConditionals } from '../src/shared/filters/preprocess';
+import { packScriptlets, type SplitScriptlets } from '../src/shared/filters/scriptlet-pack';
 import type { DnrRuleDraft } from '../src/shared/dnr-types';
 import { ALL_RESOURCE_TYPES } from '../src/shared/dnr-types';
 import { TRACKING_PARAMS } from '../src/data/trackers';
 import { buildDate } from './build-date';
 import { LIST_SOURCES, PSL_URLS } from './lists.config';
+import { isSupportedByChrome, isSupportedByFirefox } from './regex-support';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CACHE = join(ROOT, '.cache', 'lists');
-const OUT = join(ROOT, 'build', 'rulesets');
+const BUILD = join(ROOT, 'build');
 const MAX_CACHE_AGE_MS = 24 * 60 * 60 * 1000;
+
+/** Chrome guarantees every extension this many enabled static rules. */
+const GUARANTEED_STATIC_RULES = 30_000;
 
 const args = new Set(process.argv.slice(2));
 const offline = args.has('--offline');
@@ -64,6 +80,23 @@ async function download(id: string, urls: string[]): Promise<string> {
     return readFileSync(cached, 'utf8');
   }
   throw new Error(`Could not download ${id}`);
+}
+
+/** Downloads a list and, recursively, the files it `!#include`s. */
+async function downloadWithIncludes(id: string, urls: string[]): Promise<string> {
+  const text = await download(id, urls);
+  const parts = new Map<string, string>();
+  for (const name of includedFiles(text)) {
+    if (!/^[\w.-]+\.txt$/.test(name)) throw new Error(`${id}: refusing to include ${name}`);
+    parts.set(
+      name,
+      await downloadWithIncludes(
+        `${id}+${name.replace(/\.txt$/, '')}`,
+        urls.map((url) => new URL(name, url).href),
+      ),
+    );
+  }
+  return expandIncludes(text, (name) => parts.get(name) ?? '');
 }
 
 function writeJson(path: string, value: unknown): void {
@@ -111,20 +144,151 @@ function privacyHeaderRules(): DnrRuleDraft[] {
   ];
 }
 
+const generatedList = (rules: DnrRuleDraft[]): Pick<CompiledList, 'rules' | 'stats'> => ({
+  rules,
+  stats: {
+    lines: 0,
+    network: rules.length,
+    cosmetic: 0,
+    scriptlets: 0,
+    rules: rules.length,
+    unsupported: 0,
+    reasons: {},
+  },
+});
+
 function scriptletMatches(hosts: string[]): string[] {
   const patterns = new Set<string>();
-  for (const host of hosts) {
-    if (!/^[a-z0-9.-]+$/.test(host) || host.startsWith('.') || host.endsWith('.')) continue;
-    patterns.add(`*://${host}/*`);
-    if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) patterns.add(`*://*.${host}/*`);
+  for (const host of pruneSubdomains(hosts)) {
+    if (!/^[a-z0-9_-]+(\.[a-z0-9_-]+)*$/.test(host)) continue;
+    // `*.` also matches the bare hostname, but isn't allowed before an IP address.
+    patterns.add(/^\d+\.\d+\.\d+\.\d+$/.test(host) ? `*://${host}/*` : `*://*.${host}/*`);
   }
   return [...patterns].sort();
 }
 
+const isEmptyBundle = (bundle: CosmeticBundle) => Object.values(bundle).every((v) => Object.keys(v).length === 0);
+
+function compileFor(browser: 'chrome' | 'firefox', texts: Map<string, string>): Record<string, CompileStats> {
+  const out = join(BUILD, browser, 'rulesets');
+  rmSync(join(BUILD, browser), { recursive: true, force: true });
+  mkdirSync(out, { recursive: true });
+
+  const env = preprocessorEnv(browser);
+  const pruned = new Map([...texts].map(([id, text]) => [id, pruneConditionals(text, env)]));
+
+  // Lists correct each other: unbreak.txt cancels filters and scriptlets from
+  // EasyList and the rest. Only lists that are on by default get a say, since
+  // the others may well be off.
+  const facts = collectFacts('');
+  const defaults = RULESETS.filter((r) => r.defaultEnabled && pruned.has(r.id));
+  for (const { id } of defaults) collectFacts(pruned.get(id) ?? '', { format: LIST_SOURCES[id]?.format }, facts);
+
+  const commonBlockedHosts = [...collectFacts(pruned.get('shomer-base') ?? '').blockedHosts].filter(
+    (host) => !facts.badfilters.has(`||${host}^`),
+  );
+
+  const compiled = new Map<string, CompiledList>();
+  for (const [id, text] of pruned) {
+    const source = LIST_SOURCES[id];
+    compiled.set(
+      id,
+      compileFilterList(text, {
+        format: source?.format,
+        trusted: source?.trusted,
+        badfilters: facts.badfilters,
+        commonBlockedHosts,
+        isBlocked: (pattern) => isBlockedIn(facts, pattern),
+        isRegexSupported: browser === 'chrome' ? isSupportedByChrome : isSupportedByFirefox,
+      }),
+    );
+  }
+  const sharedExceptions: Record<string, string[]> = {};
+  for (const { id } of defaults) {
+    for (const [host, keys] of Object.entries(compiled.get(id)?.scriptlets.exceptions ?? {})) {
+      (sharedExceptions[host] ??= []).push(...keys);
+    }
+  }
+
+  const meta: BuildMeta = {
+    version: (JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string }).version,
+    builtAt: buildDate().toISOString(),
+    lists: {},
+    scriptlets: {},
+    cosmetic: [],
+    popups: [],
+  };
+  const scriptlets: Record<string, SplitScriptlets> = {};
+  const report: Record<string, CompileStats> = {};
+  const enabled = { rules: 0, regex: 0 };
+
+  log(`\n${browser}`);
+  for (const ruleset of RULESETS) {
+    const list = compiled.get(ruleset.id);
+    let rules: DnrRuleDraft[];
+    let stats: CompileStats;
+    if (list) {
+      ({ rules, stats } = list);
+      if (!isEmptyBundle(list.cosmetic)) {
+        writeJson(join(out, `${ruleset.id}.cosmetic.json`), list.cosmetic);
+        meta.cosmetic.push(ruleset.id);
+      }
+      if (list.popups.length > 0) {
+        writeJson(join(out, `${ruleset.id}.popups.json`), list.popups);
+        meta.popups.push(ruleset.id);
+      }
+      const exceptions = { ...sharedExceptions };
+      for (const [host, keys] of Object.entries(list.scriptlets.exceptions)) {
+        exceptions[host] = [...new Set([...(exceptions[host] ?? []), ...keys])];
+      }
+      const { exact, pattern } = packScriptlets({ entries: list.scriptlets.entries, exceptions });
+      if (exact || pattern) {
+        scriptlets[ruleset.id] = { exact, pattern };
+        meta.scriptlets[ruleset.id] = {
+          ...(exact && {
+            exact: { file: `scriptlets/${ruleset.id}.js`, matches: scriptletMatches(Object.keys(exact.hosts)) },
+          }),
+          ...(pattern && { pattern: { file: `scriptlets/${ruleset.id}.patterns.js` } }),
+        };
+      }
+    } else {
+      ({ rules, stats } = generatedList(ruleset.id === 'url-cleaning' ? urlCleaningRules() : privacyHeaderRules()));
+    }
+
+    const regex = rules.filter((r) => r.condition.regexFilter !== undefined).length;
+    if (regex > MAX_REGEX_RULES_PER_RULESET) throw new Error(`${ruleset.id}: too many regex rules (${regex})`);
+    if (ruleset.defaultEnabled) {
+      enabled.rules += rules.length;
+      enabled.regex += regex;
+    }
+
+    writeJson(join(out, `${ruleset.id}.json`), assignIds(rules));
+    meta.lists[ruleset.id] = {
+      network: stats.network,
+      rules: rules.length,
+      cosmetic: stats.cosmetic,
+      scriptlets: stats.scriptlets,
+      unsupported: stats.unsupported,
+    };
+    report[ruleset.id] = stats;
+    log(
+      `  ✓ ${ruleset.id.padEnd(18)} ${String(stats.network).padStart(6)} network → ${String(rules.length).padStart(5)} rules ` +
+        `(${String(regex).padStart(3)} regex), ${String(stats.cosmetic).padStart(6)} cosmetic, ` +
+        `${String(stats.scriptlets).padStart(5)} scriptlets, ${String(stats.unsupported).padStart(4)} unsupported`,
+    );
+  }
+  log(`  On by default: ${enabled.rules} rules, ${enabled.regex} of them regex.`);
+  if (enabled.rules > GUARANTEED_STATIC_RULES || enabled.regex > MAX_REGEX_RULES_PER_RULESET) {
+    throw new Error('The default lists exceed what browsers guarantee an extension');
+  }
+
+  writeJson(join(out, 'meta.json'), meta);
+  writeJson(join(BUILD, browser, 'scriptlets.json'), scriptlets);
+  return report;
+}
+
 async function main(): Promise<void> {
   log('Compiling filter lists…');
-  mkdirSync(OUT, { recursive: true });
-
   const psl = await download('public_suffix_list', PSL_URLS);
   mkdirSync(join(ROOT, 'src', 'generated'), { recursive: true });
   writeFileSync(
@@ -139,80 +303,18 @@ async function main(): Promise<void> {
       )};\n`,
   );
 
-  const meta = {
-    version: JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version as string,
-    builtAt: buildDate().toISOString(),
-    lists: {} as Record<
-      string,
-      { network: number; rules: number; cosmetic: number; scriptlets: number; unsupported: number }
-    >,
-    scriptlets: {} as Record<string, { file: string; matches: string[] }>,
-    cosmetic: [] as string[],
-  };
-  const report: Record<string, CompileStats> = {};
-
-  for (const ruleset of RULESETS) {
-    let rules: DnrRuleDraft[];
-    let stats: CompileStats;
-    if (ruleset.id === 'url-cleaning' || ruleset.id === 'privacy-headers') {
-      rules = ruleset.id === 'url-cleaning' ? urlCleaningRules() : privacyHeaderRules();
-      stats = {
-        lines: 0,
-        network: rules.length,
-        cosmetic: 0,
-        scriptlets: 0,
-        rules: rules.length,
-        unsupported: 0,
-        reasons: {},
-      };
-    } else {
-      const source = LIST_SOURCES[ruleset.id];
-      if (!source) throw new Error(`No source configured for ${ruleset.id}`);
-      const text = source.file
-        ? readFileSync(join(ROOT, source.file), 'utf8')
-        : await download(ruleset.id, source.urls ?? []);
-      const compiled = compileFilterList(text, { format: source.format });
-      rules = compiled.rules;
-      stats = compiled.stats;
-
-      const c = compiled.cosmetic;
-      const hasCosmetic =
-        c.high.length +
-          Object.keys(c.lowly).length +
-          Object.keys(c.specific).length +
-          Object.keys(c.procedural).length >
-          0 ||
-        c.genericExceptions.length + Object.keys(c.exceptions).length + c.elemhide.length + c.generichide.length > 0;
-      if (hasCosmetic) {
-        writeJson(join(OUT, `${ruleset.id}.cosmetic.json`), c);
-        meta.cosmetic.push(ruleset.id);
-      }
-      const hosts = Object.keys(compiled.scriptlets.entries);
-      if (hosts.length > 0) {
-        writeJson(join(OUT, `${ruleset.id}.scriptlets.json`), compiled.scriptlets);
-        meta.scriptlets[ruleset.id] = { file: `scriptlets/${ruleset.id}.js`, matches: scriptletMatches(hosts) };
-      }
-    }
-    writeJson(join(OUT, `${ruleset.id}.json`), assignIds(rules));
-    meta.lists[ruleset.id] = {
-      network: stats.network,
-      rules: rules.length,
-      cosmetic: stats.cosmetic,
-      scriptlets: stats.scriptlets,
-      unsupported: stats.unsupported,
-    };
-    report[ruleset.id] = stats;
-    log(
-      `  ✓ ${ruleset.id.padEnd(16)} ${String(stats.network).padStart(6)} network → ${String(rules.length).padStart(5)} rules, ` +
-        `${String(stats.cosmetic).padStart(5)} cosmetic, ${String(stats.scriptlets).padStart(4)} scriptlets, ` +
-        `${String(stats.unsupported).padStart(4)} unsupported`,
+  const texts = new Map<string, string>();
+  for (const { id } of RULESETS) {
+    const source = LIST_SOURCES[id];
+    if (!source) continue;
+    texts.set(
+      id,
+      source.file ? readFileSync(join(ROOT, source.file), 'utf8') : await downloadWithIncludes(id, source.urls ?? []),
     );
   }
 
-  writeJson(join(OUT, 'meta.json'), meta);
-  writeFileSync(join(ROOT, 'build', 'report.json'), JSON.stringify(report, null, 2));
-  const total = Object.values(meta.lists).reduce((a, l) => a + l.rules, 0);
-  log(`Done: ${total} static DNR rules.`);
+  const report = { chrome: compileFor('chrome', texts), firefox: compileFor('firefox', texts) };
+  writeFileSync(join(BUILD, 'report.json'), JSON.stringify(report, null, 2));
 }
 
 main().catch((error: unknown) => {

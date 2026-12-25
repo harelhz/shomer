@@ -28,19 +28,23 @@ _Shomer_ (Hebrew: שומר, "guardian") combines what usually takes four extensi
 It is an independent implementation, written from scratch in TypeScript, built natively for Manifest V3.
 
 <p align="center">
-  <img src="docs/images/popup-light.png" alt="Shomer popup showing blocked requests and third parties on a page" width="300">
+  <img src="docs/images/popup.png" alt="Shomer popup showing blocked requests and third parties on a page" width="300">
   &nbsp;&nbsp;
-  <img src="docs/images/dashboard-overview-dark.png" alt="Shomer dashboard overview in dark mode" width="520">
+  <img src="docs/images/dashboard-overview.png" alt="Shomer dashboard overview" width="520">
 </p>
 
 ## Features
 
 ### 🧱 Ads & content blocking
 
-- Compiles **EasyList, EasyPrivacy, uBlock filters (+ Privacy, + Cookie notices) and Peter Lowe's list** — about 156,000 filters — into ~15,000 native `declarativeNetRequest` rules at build time, using its own ABP/uBO filter compiler. 97.7% of filters are converted; the rest can't be expressed in MV3 (mostly `$popup`) and are reported, not silently dropped.
+- Compiles **EasyList, EasyPrivacy, Peter Lowe's list, URLhaus and all of uBlock Origin's default lists** — about 180,000 filters — into ~21,000 native `declarativeNetRequest` rules at build time, using its own ABP/uBO filter compiler. 99.6% of filters are converted; the rest can't be expressed in MV3 and are reported, not silently dropped.
+- **Close to uBlock Origin on the network**: replaying 16,000 recorded requests from 946 sites, Shomer blocked 99.3% of what uBO's own engine blocks, and 0.05% of what it allows ([how it's measured](docs/ARCHITECTURE.md#comparison-with-ublock-origin)).
+- **YouTube video ads** are removed from the player's data before it starts.
+- **Pop-up blocker** for ad tabs and pop-unders.
+- **Regional lists**, including Hebrew, that turn on by browser language or time zone.
 - **Cosmetic filtering** with uBO's "lowly generic" optimisation: the 13,000 class/id-based generic selectors are only injected when a matching class or id actually appears on the page.
 - **Procedural filters**: `:has-text()`, `:upward()`, `:matches-css()`, `:xpath()`, `:remove()`, `:style()` and more.
-- **36 scriptlets** (uBO-compatible names and arguments) to defuse anti-adblock scripts and auto-reject consent dialogs, injected before any page script runs.
+- **84 scriptlets** (uBO-compatible names and arguments) to defuse anti-adblock scripts and auto-reject consent dialogs, injected before any page script runs.
 - **Redirect surrogates** (Google Analytics, GPT, AdSense, …) so pages that depend on blocked scripts keep working.
 - **Element picker & zapper**, with smart selector generation that skips auto-generated class names.
 - **"My filters"** editor with line-by-line error reporting.
@@ -76,7 +80,10 @@ It is an independent implementation, written from scratch in TypeScript, built n
 
 ## Install
 
-> Store listings are coming. Until then, install from source — it takes a minute.
+- **[Chrome Web Store](https://chromewebstore.google.com/detail/hhpadafccabnegnmnlbcgkpodiccdfmg)** (also for Edge and Brave)
+- **[Firefox Add-ons](https://addons.mozilla.org/firefox/addon/shomer/)**
+
+Or run the latest code from source:
 
 ```bash
 git clone https://github.com/harelhz/shomer.git
@@ -144,7 +151,7 @@ docs/                architecture, threat model, filter syntax
 
 ## Roadmap
 
-- [ ] Chrome Web Store and Firefox Add-ons listings
+- [x] Chrome Web Store and Firefox Add-ons listings
 - [ ] Localisation (Hebrew first)
 - [ ] Worker-scope fingerprinting protection (OffscreenCanvas in Web Workers)
 - [ ] Per-site cosmetic filter list updates without a new release

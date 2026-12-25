@@ -40,7 +40,7 @@
 
 .sidebar a[aria-current='page'] {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-2);
 }
 
 main {

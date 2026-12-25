@@ -6,7 +6,7 @@
  * malformed or hostile input (e.g. a tampered backup file) can't put the
  * extension into an invalid state.
  */
-import { DEFAULT_LEARNING_THRESHOLD, MODULE_IDS, RULESETS, type ModuleId } from './constants';
+import { DEFAULT_LEARNING_THRESHOLD, MODULE_IDS, RULESETS, type ModuleId, type RulesetMeta } from './constants';
 
 export type TrackerAction = 'allow' | 'cookieblock' | 'block';
 export type FingerprintLevel = 'standard' | 'strict';
@@ -37,11 +37,35 @@ export interface Settings {
   customFilters: string;
 }
 
-export function defaultSettings(): Settings {
+export interface Locale {
+  languages: readonly string[];
+  timeZone: string;
+}
+
+/** Where the user is, as far as choosing regional filter lists goes. Never leaves the browser. */
+export function browserLocale(): Locale {
+  return {
+    languages: globalThis.navigator?.languages ?? [],
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  };
+}
+
+const NO_LOCALE: Locale = { languages: [], timeZone: '' };
+
+/** The time zone matters because many people run their browser in English. */
+function enabledByDefault({ defaultEnabled, region }: RulesetMeta, { languages, timeZone }: Locale): boolean {
+  if (!region) return defaultEnabled;
+  return (
+    region.timeZones.includes(timeZone) ||
+    languages.some((l) => region.languages.includes(l.toLowerCase().split('-', 1)[0] ?? ''))
+  );
+}
+
+export function defaultSettings(locale: Locale = NO_LOCALE): Settings {
   return {
     schemaVersion: 1,
     modules: { adblock: true, trackers: true, fingerprint: true, cookies: true },
-    rulesets: Object.fromEntries(RULESETS.map((r) => [r.id, r.defaultEnabled])),
+    rulesets: Object.fromEntries(RULESETS.map((r) => [r.id, enabledByDefault(r, locale)])),
     fingerprintLevel: 'standard',
     cookieMode: 'reject',
     learning: true,
@@ -66,8 +90,8 @@ const bool = (v: unknown, fallback: boolean) => (typeof v === 'boolean' ? v : fa
 
 const MAX_CUSTOM_FILTERS_LENGTH = 1_000_000;
 
-export function sanitizeSettings(input: unknown): Settings {
-  const d = defaultSettings();
+export function sanitizeSettings(input: unknown, locale: Locale = NO_LOCALE): Settings {
+  const d = defaultSettings(locale);
   if (!isRecord(input)) return d;
 
   const modules = { ...d.modules };

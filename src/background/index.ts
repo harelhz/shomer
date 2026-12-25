@@ -8,12 +8,14 @@
 import { applyAll, applyDynamicRulesSoon } from './apply';
 import { handleMessage } from './handlers';
 import { setThresholdListener } from './learning';
+import { installPopupBlocker } from './popups';
 import { ready, setLastError } from './state';
 import { removeTab, restoreTabs } from './tabs';
 import { installWebRequestObservers } from './web-request';
 
 setThresholdListener(applyDynamicRulesSoon);
 installWebRequestObservers();
+installPopupBlocker();
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   handleMessage(message, sender).then(

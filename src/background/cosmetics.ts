@@ -13,6 +13,8 @@ import {
   hostnameKeys,
   queryCosmetics,
   queryLowlyGeneric,
+  regexDomainMatches,
+  regexKeys,
   type CosmeticBundle,
   type CosmeticQueryResult,
 } from '../shared/filters/cosmetic';
@@ -52,18 +54,41 @@ export function invalidateCosmetics(): void {
   cache.clear();
 }
 
-export async function queryFrame(settings: Settings, hostname: string): Promise<CosmeticQueryResult> {
-  const hit = cache.get(hostname);
+const regexes = new WeakMap<CosmeticBundle, string[]>();
+
+function regexKeysOf(bundle: CosmeticBundle): string[] {
+  let keys = regexes.get(bundle);
+  if (!keys) regexes.set(bundle, (keys = regexKeys(bundle)));
+  return keys;
+}
+
+/** A frame, as far as filters are concerned. */
+export interface FrameLocation {
+  hostname: string;
+  pathname: string;
+  /** Hostname of the page the frame is in. */
+  topHostname: string;
+}
+
+export async function queryFrame(settings: Settings, frame: FrameLocation): Promise<CosmeticQueryResult> {
+  const { hostname, pathname, topHostname } = frame;
+  const active = await activeBundles(settings);
+  const keysOf = (h: string) => hostnameKeys(h, psl.getPublicSuffix(h));
+  const matching = active.flatMap(regexKeysOf).filter((k) => regexDomainMatches(k, hostname, pathname));
+
+  const cacheKey = [hostname, topHostname, ...matching].join(' ');
+  const hit = cache.get(cacheKey);
   if (hit) return hit;
-  const keys = hostnameKeys(hostname, psl.getPublicSuffix(hostname));
-  const result = queryCosmetics(await activeBundles(settings), keys);
+  // `example.com>>` applies to example.com and to every frame nested in it.
+  const ancestors = [...keysOf(hostname), ...keysOf(topHostname)].map((k) => `${k}>>`);
+  const result = queryCosmetics(active, [...keysOf(hostname), ...ancestors, ...matching]);
   if (cache.size >= CACHE_SIZE) cache.delete(cache.keys().next().value as string);
-  cache.set(hostname, result);
+  cache.set(cacheKey, result);
   return result;
 }
 
-export async function queryTokens(settings: Settings, hostname: string, tokens: string[]): Promise<string[]> {
-  const frame = await queryFrame(settings, hostname);
+export async function queryTokens(settings: Settings, location: FrameLocation, tokens: string[]): Promise<string[]> {
+  const frame = await queryFrame(settings, location);
   if (!frame.generic) return [];
   return queryLowlyGeneric(await activeBundles(settings), tokens, frame.exceptions);
 }

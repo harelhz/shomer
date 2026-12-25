@@ -1,55 +1,49 @@
 /**
  * Scriptlet runtime, injected into the MAIN world at document_start.
  *
- * The build produces one copy of this file per filter list, with that list's
- * scriptlet table substituted for `__SCRIPTLET_DATA__`. The background
- * registers each copy only on the hostnames that appear in its table.
+ * The build produces up to two copies of this file per filter list, with that
+ * list's scriptlet table substituted for `__SCRIPTLET_DATA__`: one the
+ * background registers only on the hostnames in the table, and one for
+ * entities and other patterns, which has to run everywhere (see
+ * shared/filters/scriptlet-pack.ts).
  */
-import type { ScriptletBundle } from '../shared/filters/cosmetic';
+import { frameKeys, regexKeysIn, selectInvocations, type PackedScriptlets } from '../shared/filters/scriptlet-pack';
 import { SCRIPTLETS } from './library';
 
-declare const __SCRIPTLET_DATA__: ScriptletBundle;
+/** JSON of a PackedScriptlets. Kept as a string so it's only parsed when needed. */
+declare const __SCRIPTLET_DATA__: string;
+/** Its hostname keys (see `joinKeys`), or '' when registration already filtered by host. */
+declare const __SCRIPTLET_KEYS__: string;
 
-/** Hostname keys without a public suffix list: parents plus every `label.*` entity. */
-export function scriptletKeys(hostname: string): string[] {
-  const labels = hostname.split('.');
-  const keys: string[] = [];
-  for (let i = 0; i < labels.length; i++) keys.push(labels.slice(i).join('.'));
-  for (let i = 0; i < labels.length - 1; i++) {
-    for (let j = i + 1; j < labels.length; j++) keys.push(`${labels.slice(i, j).join('.')}.*`);
+function hostnameOf(url: string | undefined): string {
+  try {
+    return new URL(url ?? '').hostname;
+  } catch {
+    return '';
   }
-  return keys;
 }
 
-export function selectInvocations(data: ScriptletBundle, hostname: string): string[][] {
-  const keys = scriptletKeys(hostname);
-  const exceptions = new Set<string>();
-  for (const k of keys) for (const e of data.exceptions[k] ?? []) exceptions.add(e);
-  if (exceptions.has('*')) return [];
-  const seen = new Set<string>();
-  const out: string[][] = [];
-  for (const k of keys) {
-    for (const invocation of data.entries[k] ?? []) {
-      const key = JSON.stringify(invocation);
-      if (exceptions.has(key) || seen.has(key)) continue;
-      seen.add(key);
-      out.push(invocation);
-    }
-  }
-  return out;
+function ancestorHostnames(): string[] {
+  if (window === window.top) return [];
+  const origins = location.ancestorOrigins as DOMStringList | undefined;
+  return (origins ? [...origins] : [document.referrer]).map(hostnameOf).filter(Boolean);
 }
 
 function main(): void {
-  let hostname = location.hostname;
+  const ancestors = ancestorHostnames();
   // about:blank / srcdoc frames inherit their parent's origin.
-  if (hostname === '') {
-    try {
-      hostname = new URL(location.ancestorOrigins?.[0] ?? document.referrer).hostname;
-    } catch {
-      return;
-    }
+  const hostname = location.hostname || (ancestors[0] ?? '');
+  if (hostname === '') return;
+
+  const joined = __SCRIPTLET_KEYS__;
+  const keys = frameKeys(hostname, ancestors);
+  if (joined !== '') {
+    keys.push(...regexKeysIn(joined, hostname, location.pathname));
+    if (!keys.some((k) => joined.includes(`\n${k}\n`))) return;
   }
-  for (const [name, ...args] of selectInvocations(__SCRIPTLET_DATA__, hostname)) {
+
+  const data = JSON.parse(__SCRIPTLET_DATA__) as PackedScriptlets;
+  for (const [name, ...args] of selectInvocations(data, keys)) {
     const fn = name ? SCRIPTLETS[name] : undefined;
     if (!fn) continue;
     try {

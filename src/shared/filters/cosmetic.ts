@@ -17,7 +17,10 @@ export interface CosmeticBundle {
   high: string[];
   /** Generic exceptions (`#@#.sel` with no domain) — applied across all lists. */
   genericExceptions: string[];
-  /** hostname or entity (`example.*`) → selectors to hide or style. */
+  /**
+   * hostname → selectors to hide or style. Here and below, a "hostname" key may
+   * also be an entity (`example.*`), a `/regex/` or an ancestor (`example.com>>`).
+   */
   specific: Record<string, string[]>;
   /** hostname or entity → selectors that must *not* be applied there. */
   exceptions: Record<string, string[]>;
@@ -32,7 +35,7 @@ export interface CosmeticBundle {
 }
 
 export interface ScriptletBundle {
-  /** hostname → [name, ...args] invocations */
+  /** hostname key (as in CosmeticBundle) → [name, ...args] invocations */
   entries: Record<string, string[][]>;
   /** hostname → invocation keys (JSON of [name, ...args]) to suppress, or '*' for all. */
   exceptions: Record<string, string[]>;
@@ -195,6 +198,22 @@ export function hostnameKeys(hostname: string, publicSuffix: string): string[] {
     }
   }
   return keys;
+}
+
+/** Does a `/regex/` domain match? uBO allows it to look at the path as well. */
+export function regexDomainMatches(key: string, hostname: string, pathname = ''): boolean {
+  try {
+    const re = new RegExp(key.slice(1, -1));
+    return re.test(hostname) || re.test(hostname + pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** The `/regex/` keys used in a bundle. */
+export function regexKeys(b: CosmeticBundle): string[] {
+  const keys = [b.specific, b.procedural, b.exceptions].flatMap((map) => Object.keys(map));
+  return [...new Set(keys.filter((k) => k.startsWith('/')))];
 }
 
 export interface CosmeticQueryResult {

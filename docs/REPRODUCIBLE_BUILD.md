@@ -32,5 +32,5 @@ Timestamps come from `releaseDate` in `package.json` (or `SOURCE_DATE_EPOCH`), n
 ## Notes for reviewers
 
 - The add-on makes **no network requests of its own** and loads no remote code. All rules and scripts ship in the package.
-- `rulesets/easyprivacy.json` contains names of cryptocurrency-mining domains because it **blocks** them; the add-on does not mine anything.
+- `rulesets/easyprivacy.json` and `rulesets/region-fr.json` contain names of cryptocurrency-mining domains because they **block** them; the add-on does not mine anything.
 - Scripts registered in the page's MAIN world (`content/fingerprint-*.js`, `scriptlets/*.js`, `content/gpc.js`) are the fingerprint shield and filter-list scriptlets; their source is in `src/content/fingerprint/` and `src/scriptlets/`.
