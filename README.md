@@ -80,7 +80,10 @@ It is an independent implementation, written from scratch in TypeScript, built n
 
 ## Install
 
-> Shomer is on Firefox Add-ons. To run the latest code, build it from source — it takes a minute.
+- **[Chrome Web Store](https://chromewebstore.google.com/detail/hhpadafccabnegnmnlbcgkpodiccdfmg)** (also for Edge and Brave)
+- **[Firefox Add-ons](https://addons.mozilla.org/firefox/addon/shomer/)**
+
+Or run the latest code from source:
 
 ```bash
 git clone https://github.com/harelhz/shomer.git
@@ -148,8 +151,7 @@ docs/                architecture, threat model, filter syntax
 
 ## Roadmap
 
-- [x] Firefox Add-ons listing
-- [ ] Chrome Web Store listing
+- [x] Chrome Web Store and Firefox Add-ons listings
 - [ ] Localisation (Hebrew first)
 - [ ] Worker-scope fingerprinting protection (OffscreenCanvas in Web Workers)
 - [ ] Per-site cosmetic filter list updates without a new release
