@@ -3,15 +3,16 @@
  *
  * Usage: tsx scripts/build.ts [--browser chrome|firefox|all] [--dev]
  *
- * Runs compile-lists.ts first if build/rulesets is missing.
+ * Runs compile-lists.ts first if its output is missing.
  */
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import { RULESETS } from '../src/shared/constants';
 import { RESOURCES_DIR } from '../src/shared/filters/resources';
+import { joinKeys, type SplitScriptlets } from '../src/shared/filters/scriptlet-pack';
 import { buildDate } from './build-date';
 
 type Browser = 'chrome' | 'firefox';
@@ -24,10 +25,6 @@ const argv = process.argv.slice(2);
 const browserArg = argv[argv.indexOf('--browser') + 1] ?? 'all';
 const dev = argv.includes('--dev');
 const browsers: Browser[] = browserArg === 'chrome' || browserArg === 'firefox' ? [browserArg] : ['chrome', 'firefox'];
-
-interface Meta {
-  scriptlets: Record<string, { file: string; matches: string[] }>;
-}
 
 function manifest(browser: Browser): Record<string, unknown> {
   const icons = {
@@ -137,21 +134,33 @@ async function bundle(browser: Browser, out: string): Promise<void> {
     outdir: out,
   });
 
-  // One scriptlet bundle per list, with the list's table inlined.
-  const meta = JSON.parse(readFileSync(join(BUILD, 'rulesets', 'meta.json'), 'utf8')) as Meta;
-  for (const [id, entry] of Object.entries(meta.scriptlets)) {
-    const data = readFileSync(join(BUILD, 'rulesets', `${id}.scriptlets.json`), 'utf8');
-    await esbuild.build({
-      ...common,
-      format: 'iife',
-      entryPoints: [join(src, 'scriptlets/runtime.ts')],
-      outfile: join(out, entry.file),
-      define: { ...common.define, __SCRIPTLET_DATA__: data },
-    });
+  // Up to two scriptlet bundles per list, with the list's table inlined.
+  const packed = JSON.parse(readFileSync(join(BUILD, browser, 'scriptlets.json'), 'utf8')) as Record<
+    string,
+    SplitScriptlets
+  >;
+  for (const [id, { exact, pattern }] of Object.entries(packed)) {
+    for (const [data, keys, file] of [
+      [exact, '', `${id}.js`],
+      [pattern, pattern ? joinKeys(pattern) : '', `${id}.patterns.js`],
+    ] as const) {
+      if (!data) continue;
+      await esbuild.build({
+        ...common,
+        format: 'iife',
+        entryPoints: [join(src, 'scriptlets/runtime.ts')],
+        outfile: join(out, 'scriptlets', file),
+        define: {
+          ...common.define,
+          __SCRIPTLET_DATA__: JSON.stringify(JSON.stringify(data)),
+          __SCRIPTLET_KEYS__: JSON.stringify(keys),
+        },
+      });
+    }
   }
 }
 
-function copyStatic(out: string): void {
+function copyStatic(browser: Browser, out: string): void {
   const src = join(ROOT, 'src');
   for (const page of ['popup', 'dashboard', 'onboarding']) {
     cpSync(join(src, `ui/${page}/${page}.html`), join(out, `ui/${page}.html`));
@@ -160,15 +169,12 @@ function copyStatic(out: string): void {
   cpSync(join(src, 'ui/shared/theme.css'), join(out, 'ui/theme.css'));
   cpSync(join(src, 'icons'), join(out, 'icons'), { recursive: true });
   cpSync(join(src, 'resources', RESOURCES_DIR), join(out, RESOURCES_DIR), { recursive: true });
-  mkdirSync(join(out, 'rulesets'), { recursive: true });
-  for (const file of readdirSync(join(BUILD, 'rulesets'))) {
-    if (!file.endsWith('.scriptlets.json')) cpSync(join(BUILD, 'rulesets', file), join(out, 'rulesets', file));
-  }
+  cpSync(join(BUILD, browser, 'rulesets'), join(out, 'rulesets'), { recursive: true });
   cpSync(join(ROOT, 'LICENSE'), join(out, 'LICENSE'));
 }
 
 async function main(): Promise<void> {
-  if (!existsSync(join(BUILD, 'rulesets', 'meta.json'))) {
+  if (!browsers.every((b) => existsSync(join(BUILD, b, 'scriptlets.json')))) {
     execFileSync(process.execPath, ['--import', 'tsx', join(ROOT, 'scripts/compile-lists.ts')], { stdio: 'inherit' });
   }
   for (const browser of browsers) {
@@ -176,7 +182,7 @@ async function main(): Promise<void> {
     rmSync(out, { recursive: true, force: true });
     mkdirSync(out, { recursive: true });
     await bundle(browser, out);
-    copyStatic(out);
+    copyStatic(browser, out);
     writeFileSync(join(out, 'manifest.json'), `${JSON.stringify(manifest(browser), null, 2)}\n`);
     process.stdout.write(`Built dist/${browser}\n`);
   }

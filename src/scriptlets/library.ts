@@ -17,12 +17,29 @@ import {
   onDomReady,
   onPropertyChain,
   parseNeedle,
+  parseVarargs,
   patternToRegex,
   querySelectorDeep,
+  runAt,
   safe,
   splitTopLevel,
+  stackMatches,
   toText,
+  wrapFunction,
+  wrapPath,
 } from './helpers';
+import { JsonPath } from './jsonpath';
+import {
+  jsonLinesRewrite,
+  jsonRewrite,
+  requestMatcher,
+  rewriteFetchRequests,
+  rewriteFetchResponses,
+  rewriteXhrResponses,
+  stubFetch,
+  stubXhr,
+  type Rewrite,
+} from './requests';
 
 type Scriptlet = (...args: string[]) => void;
 
@@ -69,15 +86,17 @@ function resolveConstant(raw: string): unknown {
       };
     case 'noopPromiseResolve':
       return function () {
-        return Promise.resolve();
+        return Promise.resolve(new Response());
       };
     case 'noopPromiseReject':
       return function () {
         return Promise.reject(new Error());
       };
     case 'emptyArr':
+    case '[]':
       return [];
     case 'emptyObj':
+    case '{}':
       return {};
     case 'yes':
     case 'no':
@@ -86,17 +105,22 @@ function resolveConstant(raw: string): unknown {
   if (/^-?\d+$/.test(raw)) return parseInt(raw, 10);
   if (/^-?\d+\.\d+$/.test(raw)) return parseFloat(raw);
   try {
-    return safe.jsonParse(raw);
+    return safe.jsonParse(raw.replace(/^json:/, ''));
   } catch {
     return INVALID;
   }
 }
 
+const isNullish = (v: unknown) => v === undefined || v === null;
+
 const setConstant: Scriptlet = (chain = '', rawValue = '', ...extra) => {
   if (chain === '') return;
   let value = resolveConstant(rawValue);
   if (value === INVALID) return;
-  const wrap = extra.find((e) => /^as(Function|Callback|Resolved|Rejected)$/.test(e));
+  const options = parseVarargs(extra);
+  const wrap =
+    extra.find((e) => /^as(Function|Callback|Resolved|Rejected)$/.test(e)) ??
+    (options.as ? `as${options.as.charAt(0).toUpperCase()}${options.as.slice(1)}` : undefined);
   if (wrap === 'asFunction') {
     const v = value;
     value = () => v;
@@ -109,20 +133,27 @@ const setConstant: Scriptlet = (chain = '', rawValue = '', ...extra) => {
     value = Promise.reject(value);
   }
 
-  onPropertyChain(window, chain, (owner, prop) => {
-    const desc = safe.getOwnPropertyDescriptor(owner, prop);
-    if (desc && !desc.configurable) return;
-    try {
-      safe.defineProperty(owner, prop, {
-        configurable: true,
-        enumerable: desc?.enumerable ?? true,
-        get: () => value,
-        set: noop,
-      });
-    } catch {
-      /* ignore */
-    }
-  });
+  // A value of another type means the name is used for something else on this
+  // page than what the filter was written for.
+  const conflicts = (v: unknown) => !isNullish(v) && !isNullish(value) && typeof v !== typeof value;
+  const trap = () =>
+    onPropertyChain(window, chain, (owner, prop) => {
+      const desc = safe.getOwnPropertyDescriptor(owner, prop);
+      if ((desc && !desc.configurable) || conflicts(owner[prop])) return;
+      try {
+        safe.defineProperty(owner, prop, {
+          configurable: true,
+          enumerable: desc?.enumerable ?? true,
+          get: () => value,
+          set(v) {
+            if (conflicts(v)) value = v;
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    });
+  runAt(trap, options.runAt);
 };
 
 const abortOnPropertyRead: Scriptlet = (chain = '') => {
@@ -219,13 +250,8 @@ const abortCurrentScript: Scriptlet = (target = '', needle = '', context = '') =
 
 const abortOnStackTrace: Scriptlet = (chain = '', needle = '') => {
   if (chain === '' || needle === '') return;
-  const re = patternToRegex(needle);
   guardProperty(chain, () => {
-    const stack = (new safe.Error().stack ?? '')
-      .split('\n')
-      .filter((l) => !/(chrome|moz)-extension:\/\//.test(l))
-      .join('\n');
-    if (safe.reTest(re, stack)) throw abortError();
+    if (stackMatches(needle)) throw abortError();
   });
 };
 
@@ -233,43 +259,58 @@ const abortOnStackTrace: Scriptlet = (chain = '', needle = '') => {
 /* API wrappers                                                                 */
 /* -------------------------------------------------------------------------- */
 
-function wrapMethod(owner: any, name: string, apply: (target: any, thisArg: any, args: any[]) => any): void {
-  const original = owner?.[name];
-  if (typeof original !== 'function') return;
-  owner[name] = new safe.Proxy(original, { apply });
+function elementMatches(target: unknown, spec: string): boolean {
+  if (spec === 'window') return target === window;
+  if (spec === 'document') return target === document;
+  try {
+    return target instanceof Element && target.matches(spec);
+  } catch {
+    return false;
+  }
 }
 
-const preventAddEventListener: Scriptlet = (type = '', pattern = '') => {
+const preventAddEventListener: Scriptlet = (type = '', pattern = '', ...extra) => {
   if (type === '' && pattern === '') return;
   const typeNeedle = parseNeedle(type);
   const handlerNeedle = parseNeedle(pattern);
-  wrapMethod(EventTarget.prototype, 'addEventListener', (target, thisArg, args) => {
-    const [evType, handler] = args;
-    let text = '';
-    try {
-      text = toText(typeof handler === 'function' ? handler : handler?.handleEvent);
-    } catch {
-      /* ignore */
-    }
-    if (needleMatches(typeNeedle, String(evType)) && needleMatches(handlerNeedle, text)) return undefined;
-    return safe.Reflect.apply(target, thisArg, args);
-  });
+  const options = parseVarargs(extra);
+  const install = () =>
+    wrapPath('EventTarget.prototype.addEventListener', (call) => {
+      const [evType, handler] = call.args;
+      let text = '';
+      try {
+        text = toText(typeof handler === 'function' ? handler : (handler?.handleEvent ?? handler));
+      } catch {
+        /* ignore */
+      }
+      const prevent =
+        needleMatches(typeNeedle, String(evType)) &&
+        needleMatches(handlerNeedle, text) &&
+        (!options.elements || elementMatches(call.thisArg ?? window, options.elements));
+      return prevent ? undefined : call.proceed();
+    });
+  runAt(install, options.runAt);
 };
 
+/** Matches a timer delay against `250`, `!250`, `100-300`, `-300` or `100-`. */
 function delayMatches(spec: string, delay: unknown): boolean {
   if (spec === '' || spec === '*') return true;
   const negated = spec.startsWith('!');
-  const n = parseInt(negated ? spec.slice(1) : spec, 10);
-  if (Number.isNaN(n)) return true;
-  return (Number(delay) === n) !== negated;
+  const m = /^(\d*)(-?)(\d*)$/.exec(negated ? spec.slice(1) : spec);
+  if (!m) return true;
+  const n = Math.floor(Number(delay) || 0);
+  const min = m[1] ? parseInt(m[1], 10) : 0;
+  const max = m[2] ? (m[3] ? parseInt(m[3], 10) : Infinity) : min;
+  return (n >= min && n <= max) !== negated;
 }
 
 function makeTimerDefuser(timer: 'setTimeout' | 'setInterval'): Scriptlet {
   return (needle = '', delay = '') => {
+    if (needle === '' && delay === '') return;
     const n = parseNeedle(needle);
-    wrapMethod(window, timer, (target, thisArg, args) => {
-      if (needleMatches(n, toText(args[0])) && delayMatches(delay, args[1])) args[0] = noop;
-      return safe.Reflect.apply(target, thisArg, args);
+    wrapFunction(window, timer, (call) => {
+      if (needleMatches(n, toText(call.args[0])) && delayMatches(delay, call.args[1])) call.args[0] = noop;
+      return call.proceed();
     });
   };
 }
@@ -281,196 +322,367 @@ function makeTimerBooster(timer: 'setTimeout' | 'setInterval'): Scriptlet {
     let factor = parseFloat(boost);
     if (!Number.isFinite(factor)) factor = 0.05;
     factor = Math.min(50, Math.max(0.001, factor));
-    wrapMethod(window, timer, (target, thisArg, args) => {
+    wrapFunction(window, timer, (call) => {
+      const { args } = call;
       if (needleMatches(n, toText(args[0])) && (delayValue === -1 || Number(args[1]) === delayValue)) {
         args[1] = Number(args[1] ?? 0) * factor;
       }
-      return safe.Reflect.apply(target, thisArg, args);
+      return call.proceed();
     });
   };
 }
 
 const preventRequestAnimationFrame: Scriptlet = (needle = '') => {
   const n = parseNeedle(needle);
-  wrapMethod(window, 'requestAnimationFrame', (target, thisArg, args) => {
-    if (needleMatches(n, toText(args[0]))) args[0] = noop;
-    return safe.Reflect.apply(target, thisArg, args);
+  wrapFunction(window, 'requestAnimationFrame', (call) => {
+    if (needleMatches(n, toText(call.args[0]))) call.args[0] = noop;
+    return call.proceed();
   });
 };
 
-const preventWindowOpen: Scriptlet = (pattern = '', delay = '') => {
+/**
+ * Without a delay, `window.open()` returns null like a pop-up blocker would.
+ * With one, the page gets a decoy window for that many seconds, for scripts
+ * that check whether their pop-up really opened.
+ */
+const preventWindowOpen: Scriptlet = (pattern = '', delay = '', decoy = '') => {
   const n = parseNeedle(pattern);
-  const lifetime = Math.max(1, parseInt(delay, 10) || 10) * 1000;
-  wrapMethod(window, 'open', (target, thisArg, args) => {
-    if (!needleMatches(n, String(args[0] ?? ''))) return safe.Reflect.apply(target, thisArg, args);
-    // Return a decoy window so scripts that check the return value don't
-    // conclude a popup blocker is active.
-    const frame = document.createElement('iframe');
-    frame.style.setProperty('display', 'none', 'important');
+  const lifetime = (parseFloat(delay) || 0) * 1000;
+  wrapFunction(window, 'open', (call) => {
+    if (!needleMatches(n, call.args.join(' '))) return call.proceed();
+    if (delay === '') return null;
+    if (decoy === 'blank') {
+      call.args[0] = 'about:blank';
+      const popup = call.proceed() as Window | null;
+      safe.setTimeout(() => popup?.close(), lifetime);
+      return popup;
+    }
+    const url = String(call.args[0] ?? '');
+    const frame = document.createElement(decoy === 'obj' ? 'object' : 'iframe');
+    if (frame instanceof HTMLIFrameElement) frame.src = url;
+    else frame.data = url;
+    for (const [prop, value] of [
+      ['position', 'fixed'],
+      ['top', '-1px'],
+      ['width', '1px'],
+      ['height', '1px'],
+    ] as const) {
+      frame.style.setProperty(prop, value, 'important');
+    }
     (document.body ?? document.documentElement).appendChild(frame);
-    const decoy = frame.contentWindow;
     safe.setTimeout(() => frame.remove(), lifetime);
-    return decoy;
+    const popup = frame.contentWindow;
+    if (!popup) return null;
+    try {
+      safe.defineProperty(popup, 'closed', { value: false });
+    } catch {
+      /* cross-origin */
+    }
+    return popup;
   });
 };
 
 const preventEval: Scriptlet = (needle = '') => {
   const n = parseNeedle(needle);
-  wrapMethod(window, 'eval', (target, thisArg, args) => {
-    if (needleMatches(n, String(args[0]))) return undefined;
-    return safe.Reflect.apply(target, thisArg, args);
-  });
+  wrapFunction(window, 'eval', (call) => (needleMatches(n, String(call.args[0])) ? undefined : call.proceed()));
 };
 
-/** Parses `url:/ads/ method:POST` or a bare URL pattern. */
-function parsePropsToMatch(text: string): Map<string, ReturnType<typeof parseNeedle>> {
-  const props = new Map<string, ReturnType<typeof parseNeedle>>();
-  if (text === '' || text === '*') return props;
-  for (const part of text.split(/\s+/)) {
-    const m = /^(\w+):(.+)$/.exec(part);
-    if (m?.[1] && m[2] !== undefined) props.set(m[1], parseNeedle(m[2]));
-    else props.set('url', parseNeedle(part));
-  }
-  return props;
-}
+const makePreventFetch =
+  (trusted: boolean): Scriptlet =>
+  (propsToMatch = '', responseBody = '', responseType = '', ...extra) => {
+    if (propsToMatch === '' && responseBody === '') return;
+    stubFetch(propsToMatch, responseBody, responseType, parseInt(parseVarargs(extra).throttle ?? '', 10) || 0, trusted);
+  };
 
-function propsMatch(props: Map<string, ReturnType<typeof parseNeedle>>, details: Record<string, unknown>): boolean {
-  for (const [key, needle] of props) {
-    if (!needleMatches(needle, String(details[key] ?? ''))) return false;
-  }
-  return true;
-}
-
-function responseBodyFor(spec: string): string {
-  switch (spec) {
-    case 'emptyObj':
-      return '{}';
-    case 'emptyArr':
-      return '[]';
-    case 'emptyStr':
-    case '':
-      return '';
-    case 'true':
-    case 'false':
-      return spec;
-    default:
-      return spec;
-  }
-}
-
-const preventFetch: Scriptlet = (propsToMatch = '', responseBody = '') => {
-  const props = parsePropsToMatch(propsToMatch);
-  if (props.size === 0 && propsToMatch === '') return;
-  const body = responseBodyFor(responseBody);
-  wrapMethod(window, 'fetch', (target, thisArg, args) => {
-    const [resource, init] = args;
-    const details: Record<string, unknown> = {};
-    try {
-      if (resource instanceof Request) {
-        details.url = resource.url;
-        details.method = resource.method;
-      } else {
-        details.url = String(resource);
-      }
-      if (init && typeof init === 'object') Object.assign(details, init);
-    } catch {
-      /* ignore */
-    }
-    if (!propsMatch(props, details)) return safe.Reflect.apply(target, thisArg, args);
-    const response = new Response(body, { status: 200, statusText: 'OK', headers: { 'Content-Type': 'text/plain' } });
-    try {
-      safe.defineProperty(response, 'url', { value: String(details.url ?? '') });
-      safe.defineProperty(response, 'type', { value: 'basic' });
-    } catch {
-      /* ignore */
-    }
-    return Promise.resolve(response);
-  });
-};
-
-const preventXhr: Scriptlet = (propsToMatch = '') => {
-  const props = parsePropsToMatch(propsToMatch);
-  if (props.size === 0 && propsToMatch === '') return;
-  const blocked = new WeakMap<XMLHttpRequest, string>();
-  const proto = XMLHttpRequest.prototype;
-  wrapMethod(proto, 'open', (target, thisArg, args) => {
-    const [method, url] = args;
-    if (propsMatch(props, { method, url: String(url) })) blocked.set(thisArg, String(url));
-    else blocked.delete(thisArg);
-    return safe.Reflect.apply(target, thisArg, args);
-  });
-  wrapMethod(proto, 'send', (target, thisArg: XMLHttpRequest, args) => {
-    const url = blocked.get(thisArg);
-    if (url === undefined) return safe.Reflect.apply(target, thisArg, args);
-    const define = (name: string, value: unknown) => {
-      try {
-        safe.defineProperty(thisArg, name, { value, configurable: true });
-      } catch {
-        /* ignore */
-      }
-    };
-    define('readyState', 4);
-    define('status', 200);
-    define('statusText', 'OK');
-    define('responseURL', url);
-    define('response', thisArg.responseType === 'json' ? null : '');
-    define('responseText', '');
-    safe.setTimeout(() => {
-      for (const type of ['readystatechange', 'load', 'loadend']) thisArg.dispatchEvent(new Event(type));
-    }, 1);
-    return undefined;
-  });
-};
+const makePreventXhr =
+  (trusted: boolean): Scriptlet =>
+  (propsToMatch = '', directive = '') => {
+    if (propsToMatch === '' && directive === '') return;
+    stubXhr(propsToMatch, directive, trusted);
+  };
 
 /* -------------------------------------------------------------------------- */
 /* JSON pruning                                                                 */
 /* -------------------------------------------------------------------------- */
 
-/** Removes `a.b.c`-style paths; `[]` or `*` matches any key at that level. */
-function prunePath(obj: any, segments: string[]): boolean {
+/**
+ * Finds `a.b.c`-style paths and, if `prune` is set, deletes what they lead to.
+ * `[]` and `{}` stand for every item of an array or object, `*` for every key.
+ * `[-]` and `{-}` delete the items in which the rest of the path exists, so
+ * `items.[-].isAd` removes the ads and keeps everything else.
+ */
+function walkPath(obj: any, segments: readonly string[], prune: boolean): boolean {
   if (obj === null || typeof obj !== 'object') return false;
   const [head, ...rest] = segments;
-  if (head === undefined) return false;
-  const keys = head === '[]' || head === '*' ? Object.keys(obj) : [head];
-  let pruned = false;
+  if (head === undefined) return true;
+  const isArray = Array.isArray(obj);
+  if (head === '[-]' || head === '{-}') {
+    if (isArray !== (head === '[-]')) return false;
+    const doomed = Object.keys(obj).filter((k) => (rest.length === 0 ? true : walkPath(obj[k], rest, false)));
+    if (prune) {
+      for (const k of doomed.reverse()) {
+        if (isArray) obj.splice(Number(k), 1);
+        else delete obj[k];
+      }
+    }
+    return doomed.length > 0;
+  }
+  let keys: string[];
+  if (head === '[]' || head === '{}') keys = isArray === (head === '[]') ? Object.keys(obj) : [];
+  else if (head === '*') keys = Object.keys(obj);
+  else keys = Object.prototype.hasOwnProperty.call(obj, head) ? [head] : [];
+  let found = false;
   for (const key of keys) {
-    if (!(key in obj)) continue;
-    if (rest.length === 0) {
-      delete obj[key];
-      pruned = true;
-    } else if (prunePath(obj[key], rest)) {
-      pruned = true;
+    if (rest.length > 0) found = walkPath(obj[key], rest, prune) || found;
+    else {
+      if (prune) delete obj[key];
+      found = true;
     }
   }
-  return pruned;
+  return found;
 }
 
-function hasPath(obj: any, segments: string[]): boolean {
-  if (segments.length === 0) return true;
-  if (obj === null || typeof obj !== 'object') return false;
-  const [head, ...rest] = segments;
-  if (head === '[]' || head === '*') return Object.keys(obj).some((k) => hasPath(obj[k], rest));
-  return head !== undefined && head in obj && hasPath(obj[head], rest);
+/** Splits a space-separated list of paths; `a[].b` is accepted for `a.[].b`. */
+const parsePaths = (text: string) =>
+  text
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((path) => path.replace(/([^.])\[\]/g, '$1.[]').split('.'));
+
+function makePruner(propsToRemove: string, requiredPaths: string, stack?: string): (obj: unknown) => boolean {
+  const remove = parsePaths(propsToRemove);
+  const required = parsePaths(requiredPaths);
+  return (obj) => {
+    if (!required.every((path) => walkPath(obj, path, false)) || !stackMatches(stack)) return false;
+    let pruned = false;
+    for (const path of remove) pruned = walkPath(obj, path, true) || pruned;
+    return pruned;
+  };
 }
 
-const toSegments = (path: string) => path.replace(/\[\]/g, '.[]').split('.').filter(Boolean);
-
-const jsonPrune: Scriptlet = (propsToRemove = '', requiredPaths = '') => {
-  if (propsToRemove === '') return;
-  const remove = propsToRemove.split(/\s+/).filter(Boolean).map(toSegments);
-  const required = requiredPaths.split(/\s+/).filter(Boolean).map(toSegments);
-  const prune = (obj: unknown) => {
+/** Runs `edit` on everything that comes out of `JSON.parse` and `Response.json()`. */
+function editParsedJson(edit: (obj: any) => unknown, sourceMatches: (text: string) => boolean = () => true): void {
+  const apply = (obj: unknown) => {
     try {
-      if (required.every((r) => hasPath(obj, r))) for (const p of remove) prunePath(obj, p);
+      if (typeof obj === 'object' && obj !== null) edit(obj);
     } catch {
-      /* ignore */
+      /* leave it alone */
     }
     return obj;
   };
-  wrapMethod(JSON, 'parse', (target, thisArg, args) => prune(safe.Reflect.apply(target, thisArg, args)));
-  wrapMethod(Response.prototype, 'json', (target, thisArg, args) =>
-    (safe.Reflect.apply(target, thisArg, args) as Promise<unknown>).then(prune),
+  wrapFunction(JSON, 'parse', (call) => {
+    const obj: unknown = call.proceed();
+    return sourceMatches(String(call.args[0])) ? apply(obj) : obj;
+  });
+  wrapFunction(Response.prototype, 'json', (call) => (call.proceed() as Promise<unknown>).then(apply));
+}
+
+const jsonPrune: Scriptlet = (propsToRemove = '', requiredPaths = '', stack = '') => {
+  if (propsToRemove !== '') editParsedJson(makePruner(propsToRemove, requiredPaths, stack));
+};
+
+const jsonPruneFetchResponse: Scriptlet = (propsToRemove = '', requiredPaths = '', ...extra) => {
+  if (propsToRemove === '') return;
+  const { propsToMatch = '', stackToMatch } = parseVarargs(extra);
+  rewriteFetchResponses(
+    requestMatcher(propsToMatch),
+    jsonRewrite(makePruner(propsToRemove, requiredPaths, stackToMatch)),
   );
+};
+
+const jsonPruneXhrResponse: Scriptlet = (propsToRemove = '', requiredPaths = '', ...extra) => {
+  if (propsToRemove === '') return;
+  const { propsToMatch = '', stackToMatch } = parseVarargs(extra);
+  const prune = makePruner(propsToRemove, requiredPaths, stackToMatch);
+  rewriteXhrResponses(requestMatcher(propsToMatch), jsonRewrite(prune), prune);
+};
+
+const evaldataPrune: Scriptlet = (propsToRemove = '', requiredPaths = '') => {
+  if (propsToRemove === '') return;
+  const prune = makePruner(propsToRemove, requiredPaths);
+  wrapFunction(window, 'eval', (call) => {
+    const result: unknown = call.proceed();
+    if (typeof result === 'object') prune(result);
+    return result;
+  });
+};
+
+/* -------------------------------------------------------------------------- */
+/* JSONPath editing                                                             */
+/* -------------------------------------------------------------------------- */
+
+/** Parses a query, refusing ones that write values unless the scriptlet is trusted. */
+function parseQuery(query: string, trusted: boolean): JsonPath | null {
+  const path = JsonPath.parse(query);
+  return path && (trusted || !path.assigns) ? path : null;
+}
+
+/** Builds the trusted and untrusted variants of a scriptlet whose query is its first argument. */
+const jsonEditor = (install: (edit: (obj: any) => boolean, options: Record<string, string>) => void) =>
+  [false, true].map((trusted): Scriptlet => (query = '', ...extra) => {
+    const path = parseQuery(query, trusted);
+    if (path) install((obj) => path.apply(obj), parseVarargs(extra));
+  }) as [Scriptlet, Scriptlet];
+
+const [jsonEdit, trustedJsonEdit] = jsonEditor((edit, options) => {
+  const re = patternToRegex(options.matches ?? '');
+  editParsedJson(edit, (text) => safe.reTest(re, text));
+});
+const [jsonEditFetchResponse, trustedJsonEditFetchResponse] = jsonEditor((edit, options) =>
+  rewriteFetchResponses(requestMatcher(options.propsToMatch ?? ''), jsonRewrite(edit)),
+);
+const [jsonEditXhrResponse, trustedJsonEditXhrResponse] = jsonEditor((edit, options) =>
+  rewriteXhrResponses(requestMatcher(options.propsToMatch ?? ''), jsonRewrite(edit), edit),
+);
+const [jsonEditFetchRequest, trustedJsonEditFetchRequest] = jsonEditor((edit, options) =>
+  rewriteFetchRequests(requestMatcher(options.propsToMatch ?? ''), jsonRewrite(edit)),
+);
+const [jsonlEditFetchResponse, trustedJsonlEditFetchResponse] = jsonEditor((edit, options) =>
+  rewriteFetchResponses(requestMatcher(options.propsToMatch ?? ''), jsonLinesRewrite(edit)),
+);
+const [jsonlEditXhrResponse, trustedJsonlEditXhrResponse] = jsonEditor((edit, options) =>
+  rewriteXhrResponses(requestMatcher(options.propsToMatch ?? ''), jsonLinesRewrite(edit)),
+);
+
+/** Edits an object on its way into a function. The caller's object is left untouched. */
+const makeEditInboundObject =
+  (trusted: boolean): Scriptlet =>
+  (chain = '', position = '', query = '') => {
+    const path = parseQuery(query, trusted);
+    const index = parseInt(position, 10);
+    if (!path || chain === '' || Number.isNaN(index)) return;
+    wrapPath(chain, (call) => {
+      const i = index < 0 ? call.args.length + index : index;
+      const value: unknown = call.args[i];
+      if (typeof value === 'object' && value !== null) {
+        try {
+          const copy: unknown = structuredClone(value);
+          if (path.apply(copy)) call.args[i] = copy;
+        } catch {
+          /* not cloneable */
+        }
+      }
+      return call.proceed();
+    });
+  };
+
+/** Edits the object a function returns. */
+const makeEditOutboundObject =
+  (trusted: boolean): Scriptlet =>
+  (chain = '', query = '') => {
+    const path = parseQuery(query, trusted);
+    if (!path || chain === '') return;
+    wrapPath(chain, (call) => {
+      const result: unknown = call.proceed();
+      if (result instanceof Promise) {
+        return result.then((value: unknown) => {
+          path.apply(value);
+          return value;
+        });
+      }
+      path.apply(result);
+      return result;
+    });
+  };
+
+/** Edits an object when the page stores it in, or reads it from, a property. */
+const makeEditObjectOn =
+  (event: 'get' | 'set', trusted: boolean): Scriptlet =>
+  (chain = '', query = '') => {
+    const path = parseQuery(query, trusted);
+    if (!path || chain === '') return;
+    onPropertyChain(window, chain, (owner, prop) => {
+      let value = owner[prop];
+      path.apply(value);
+      try {
+        safe.defineProperty(owner, prop, {
+          configurable: true,
+          enumerable: true,
+          get() {
+            if (event === 'get') path.apply(value);
+            return value;
+          },
+          set(v) {
+            value = v;
+            if (event === 'set') path.apply(value);
+          },
+        });
+      } catch {
+        /* ignore */
+      }
+    });
+  };
+
+/* -------------------------------------------------------------------------- */
+/* Text, XML and playlist responses                                             */
+/* -------------------------------------------------------------------------- */
+
+const replaceIn =
+  (pattern: string, replacement: string): Rewrite =>
+  (text) => {
+    const re = patternToRegex(pattern === '*' ? '/^.*$/s' : pattern);
+    return safe.strReplace(text, re, replacement);
+  };
+
+const replaceFetchResponse: Scriptlet = (pattern = '', replacement = '', propsToMatch = '') => {
+  if (pattern !== '') rewriteFetchResponses(requestMatcher(propsToMatch), replaceIn(pattern, replacement));
+};
+
+const replaceXhrResponse: Scriptlet = (pattern = '', replacement = '', propsToMatch = '') => {
+  if (pattern !== '') rewriteXhrResponses(requestMatcher(propsToMatch), replaceIn(pattern, replacement));
+};
+
+function rewriteResponses(urlPattern: string, rewrite: Rewrite): void {
+  const re = patternToRegex(urlPattern);
+  const matches = ({ url }: Record<string, unknown>) => safe.reTest(re, String(url));
+  rewriteFetchResponses(matches, rewrite);
+  rewriteXhrResponses(matches, rewrite);
+}
+
+const xmlPrune: Scriptlet = (selector = '', requiredSelector = '', urlPattern = '') => {
+  if (selector === '') return;
+  const xpath = /^xpath\((.+)\)$/s.exec(selector)?.[1];
+  rewriteResponses(urlPattern, (text) => {
+    if (!/^\s*</.test(text)) return text;
+    const doc = new DOMParser().parseFromString(text, 'text/xml');
+    if (requiredSelector !== '' && !doc.querySelector(requiredSelector)) return text;
+    let nodes: (Node | null)[];
+    if (xpath) {
+      const result = doc.evaluate(xpath, doc, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null);
+      nodes = Array.from({ length: result.snapshotLength }, (_, i) => result.snapshotItem(i));
+    } else nodes = [...doc.querySelectorAll(selector)];
+    if (nodes.length === 0) return text;
+    for (const node of nodes) {
+      if (node instanceof Attr) node.ownerElement?.removeAttributeNode(node);
+      else (node as Element | null)?.remove();
+    }
+    return new XMLSerializer().serializeToString(doc);
+  });
+};
+
+/** Drops ad segments from HLS playlists. */
+const m3uPrune: Scriptlet = (pattern = '', urlPattern = '') => {
+  if (pattern === '') return;
+  const re = /^\/.+\/[gmsi]*$/.test(pattern)
+    ? patternToRegex(pattern)
+    : new RegExp(pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*?'));
+  rewriteResponses(urlPattern, (text) => {
+    if (!/^\s*#EXTM3U/.test(text)) return text;
+    // A multiline expression describes the block to remove…
+    if (re.multiline) {
+      const flags = [...new Set(`${re.flags}s`)].join('');
+      return safe.strReplace(text, new RegExp(re.source, flags), '').replace(/\n{2,}/g, '\n');
+    }
+    // …anything else matches the URL of a segment, which follows its #EXTINF line.
+    const lines = text.split(/\r?\n/);
+    const kept: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i]?.startsWith('#EXTINF') && safe.reTest(re, lines[i + 1] ?? '')) {
+        i += lines[i + 2]?.startsWith('#EXT-X-DISCONTINUITY') ? 2 : 1;
+      } else kept.push(lines[i] ?? '');
+    }
+    return kept.join('\n');
+  });
 };
 
 /* -------------------------------------------------------------------------- */
@@ -486,9 +698,10 @@ function readCookie(name: string): string | null {
   return null;
 }
 
-function writeCookie(name: string, value: string, path: string, expiresSec?: number): boolean {
+function writeCookie(name: string, value: string, path: string, expiresSec?: number, domain?: string): boolean {
   if (/[;\s]/.test(name) || value.includes(';')) return false;
   let cookie = `${name}=${value}`;
+  if (domain) cookie += `; domain=${domain}`;
   if (path !== 'none') cookie += `; path=${path || '/'}`;
   if (expiresSec !== undefined) cookie += `; expires=${new Date(Date.now() + expiresSec * 1000).toUTCString()}`;
   if (location.protocol === 'https:') cookie += '; Secure; SameSite=Lax';
@@ -501,7 +714,7 @@ function writeCookie(name: string, value: string, path: string, expiresSec?: num
 }
 
 function makeSetCookie(trusted: boolean, reload: boolean): Scriptlet {
-  return (name = '', rawValue = '', third = '', fourth = '') => {
+  return (name = '', rawValue = '', third = '', fourth = '', ...extra) => {
     if (name === '') return;
     let value: string;
     let expires: number | undefined;
@@ -520,7 +733,8 @@ function makeSetCookie(trusted: boolean, reload: boolean): Scriptlet {
     }
     if (readCookie(name) === value) return;
     const wasSet = readCookie(name) !== null;
-    if (writeCookie(name, value, path, expires) && reload && !wasSet) location.reload();
+    if (writeCookie(name, value, path, expires, trusted ? parseVarargs(extra).domain : undefined) && reload && !wasSet)
+      location.reload();
   };
 }
 
@@ -552,7 +766,7 @@ function makeSetStorageItem(kind: 'localStorage' | 'sessionStorage', trusted: bo
   };
 }
 
-const cookieRemover: Scriptlet = (needle = '') => {
+const cookieRemover: Scriptlet = (needle = '', ...extra) => {
   const re = patternToRegex(needle);
   const remove = () => {
     for (const part of document.cookie.split(/;\s*/)) {
@@ -572,6 +786,9 @@ const cookieRemover: Scriptlet = (needle = '') => {
   remove();
   onDomReady(remove);
   window.addEventListener('beforeunload', remove);
+  for (const event of (parseVarargs(extra).when ?? '').split(/\s+/).filter(Boolean)) {
+    document.addEventListener(event, remove, { passive: true });
+  }
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') remove();
   });
@@ -659,20 +876,43 @@ const removeClass: Scriptlet = (classes = '', selector = '', behavior = '') => {
   runOnElements(sel, behavior, (el) => el.classList.remove(...names));
 };
 
-const setAttr: Scriptlet = (selector = '', attr = '', value = '') => {
-  if (selector === '' || attr === '' || /^on/i.test(attr)) return;
-  const copyFrom = /^\[([\w-]+)\]$/.exec(value)?.[1];
-  if (!copyFrom && !isSafeValue(value)) return;
-  runOnElements(selector, 'stay', (el) => {
-    const v = copyFrom ? el.getAttribute(copyFrom) : value;
-    if (v !== null && el.getAttribute(attr) !== v) el.setAttribute(attr, v);
-  });
-};
+const makeSetAttr =
+  (trusted: boolean): Scriptlet =>
+  (selector = '', attr = '', value = '') => {
+    if (selector === '' || attr === '' || /^on/i.test(attr)) return;
+    const copyFrom = /^\[([\w-]+)\]$/.exec(value)?.[1];
+    if (!copyFrom && !trusted && !isSafeValue(value)) return;
+    runOnElements(selector, 'stay', (el) => {
+      const v = copyFrom ? el.getAttribute(copyFrom) : value;
+      if (v !== null && el.getAttribute(attr) !== v) el.setAttribute(attr, v);
+    });
+  };
 
-function observeTextNodes(nodeName: string, onNode: (node: Node) => void): void {
+/**
+ * Sets the text of a node, also on pages that enforce Trusted Types (YouTube
+ * does), where assigning a plain string to a script would throw.
+ */
+function setText(node: Node, text: string): void {
+  try {
+    node.textContent = text;
+  } catch {
+    const { trustedTypes } = window as any;
+    const policy = trustedTypes?.createPolicy(`p${Math.random().toString(36).slice(2)}`, {
+      createScript: (s: string) => s,
+    });
+    node.textContent = policy?.createScript(text) ?? node.textContent;
+  }
+}
+
+function observeTextNodes(nodeName: string, onNode: (node: Node) => boolean): void {
   const reNode = patternToRegex(nodeName, 'i');
+  const matchesName = (node: Node) =>
+    nodeName.startsWith('/')
+      ? safe.reTest(reNode, node.nodeName)
+      : node.nodeName.toLowerCase() === nodeName.toLowerCase();
+  const own = document.currentScript;
   const visit = (node: Node) => {
-    if (safe.reTest(reNode, node.nodeName)) onNode(node);
+    if (node !== own && matchesName(node)) onNode(node);
   };
   const observer = new safe.MutationObserver((mutations) => {
     for (const m of mutations) {
@@ -681,31 +921,48 @@ function observeTextNodes(nodeName: string, onNode: (node: Node) => void): void 
         if (node.nodeType === Node.TEXT_NODE && node.parentNode) visit(node.parentNode);
       }
     }
+    observer.takeRecords(); // our own edits
   });
   observer.observe(document, { childList: true, subtree: true });
   document.querySelectorAll('*').forEach(visit);
 }
 
-const removeNodeText: Scriptlet = (nodeName = '', pattern = '') => {
-  if (nodeName === '' || pattern === '') return;
-  const re = patternToRegex(pattern);
-  observeTextNodes(nodeName, (node) => {
-    if (safe.reTest(re, node.textContent ?? '')) node.textContent = '';
-  });
-};
+const removeNodeText: Scriptlet = (nodeName = '', pattern = '', ...extra) =>
+  replaceNodeText(nodeName, '/^.*$/s', '', 'condition', pattern, ...extra);
 
 const replaceNodeText: Scriptlet = (nodeName = '', pattern = '', replacement = '', ...extra) => {
   if (nodeName === '' || pattern === '') return;
-  const re = patternToRegex(pattern);
-  const conditionIndex = extra.indexOf('condition');
-  const condition = conditionIndex !== -1 ? patternToRegex(extra[conditionIndex + 1] ?? '') : null;
+  const re = patternToRegex(pattern, 's');
+  const options = parseVarargs(extra);
+  const condition = parseNeedle(options.condition ?? options.includes ?? '');
+  const text = expandValuePlaceholders(replacement);
   observeTextNodes(nodeName, (node) => {
-    const text = node.textContent ?? '';
-    if (condition && !safe.reTest(condition, text)) return;
-    const next = safe.strReplace(text, re, replacement);
-    if (next !== text) node.textContent = next;
+    const before = node.textContent ?? '';
+    if (before === '' || !needleMatches(condition, before)) return false;
+    const after = safe.strReplace(before, re, text);
+    if (after === before) return false;
+    setText(node, after);
+    return true;
   });
 };
+
+/** Extracts a destination from a redirect link: `?url`, optionally followed by more steps. */
+function followUrlSteps(href: string, steps: string[]): string | null {
+  let value: string | null = href;
+  try {
+    for (const step of steps) {
+      if (value === null) return null;
+      if (step.startsWith('?')) value = new URL(value).searchParams.get(step.slice(1));
+      else if (step === '-base64') value = atob(value);
+      else if (step === '-uricomponent') value = decodeURIComponent(value);
+      else if (step === '+https') value = value.replace(/^https?:\/\/|^/, 'https://');
+      else return null;
+    }
+  } catch {
+    return null;
+  }
+  return value;
+}
 
 const hrefSanitizer: Scriptlet = (selector = '', source = 'text') => {
   if (selector === '') return;
@@ -713,13 +970,8 @@ const hrefSanitizer: Scriptlet = (selector = '', source = 'text') => {
     if (!(el instanceof HTMLAnchorElement)) return;
     let candidate: string | null = null;
     if (source === 'text' || source === '') candidate = el.textContent?.trim() ?? null;
-    else if (source.startsWith('?')) {
-      try {
-        candidate = new URL(el.href).searchParams.get(source.slice(1));
-      } catch {
-        /* ignore */
-      }
-    } else if (/^\[[\w-]+\]$/.test(source)) candidate = el.getAttribute(source.slice(1, -1));
+    else if (source.startsWith('?')) candidate = followUrlSteps(el.href, source.split(/\s+/));
+    else if (/^\[[\w-]+\]$/.test(source)) candidate = el.getAttribute(source.slice(1, -1));
     if (!candidate || !/^https?:\/\//.test(candidate)) return;
     try {
       el.href = new URL(candidate).href;
@@ -804,8 +1056,274 @@ const fuckadblockDefuser: Scriptlet = () => {
   }
 };
 
+/* -------------------------------------------------------------------------- */
+/* Trusted function wrappers                                                    */
+/* -------------------------------------------------------------------------- */
+
+const replaceArgument: Scriptlet = (chain = '', position = '', value = '', ...extra) => {
+  if (chain === '' || position === '') return;
+  let replace: (before: any) => unknown;
+  if (value.startsWith('repl:/')) {
+    const m = /^\/((?:[^/\\]|\\.|\[(?:[^\]\\]|\\.)*\])+)\/((?:[^/\\]|\\.)*)\/([a-z]*)$/s.exec(value.slice(5));
+    if (!m?.[1]) return;
+    const re = new RegExp(m[1], m[3]);
+    const replacement = (m[2] ?? '').replaceAll('\\/', '/');
+    replace = (before) => String(before).replace(re, replacement);
+  } else if (value.startsWith('add:')) {
+    const delta = parseFloat(value.slice(4));
+    replace = (before) => Number(before) + delta;
+  } else {
+    const constant = resolveConstant(value);
+    if (constant === INVALID) return;
+    replace = () => constant;
+  }
+  const condition = parseNeedle(parseVarargs(extra).condition ?? '');
+  const index = parseInt(position, 10) || 0;
+  wrapPath(chain, (call) => {
+    if (position === 'this') {
+      if (needleMatches(condition, toText(call.thisArg))) call.thisArg = replace(call.thisArg);
+      return call.proceed();
+    }
+    const i = index < 0 ? call.args.length + index : index;
+    if (i in call.args && needleMatches(condition, toText(call.args[i]))) call.args[i] = replace(call.args[i]);
+    return call.proceed();
+  });
+};
+
+const replaceOutboundText: Scriptlet = (chain = '', pattern = '', replacement = '', ...extra) => {
+  if (chain === '' || pattern === '') return;
+  const re = patternToRegex(pattern);
+  const options = parseVarargs(extra);
+  const condition = parseNeedle(options.condition ?? '');
+  const base64 = options.encoding === 'base64';
+  wrapPath(chain, (call) => {
+    const result: unknown = call.proceed();
+    if (typeof result !== 'string') return result;
+    try {
+      const before = base64 ? atob(result) : result;
+      if (!needleMatches(condition, before)) return result;
+      const after = safe.strReplace(before, re, replacement);
+      if (after === before) return result;
+      return base64 ? btoa(after) : after;
+    } catch {
+      return result;
+    }
+  });
+};
+
+/** One `|`-separated element of a call signature; undefined accepts anything. */
+function parseSignaturePart(part: string): ((value: unknown) => boolean) | undefined {
+  const quoted = /^"(.*)"$/s.exec(part)?.[1];
+  if (quoted !== undefined || /^\/.+\/$/.test(part)) {
+    const re = patternToRegex(quoted ?? part);
+    return (value) => safe.reTest(re, toText(value));
+  }
+  const constants: Record<string, unknown> = { true: true, false: false, null: null, undefined: undefined };
+  return part in constants ? (value) => value === constants[part] : undefined;
+}
+
+const suppressNativeMethod: Scriptlet = (chain = '', signature = '', how = '', stack = '') => {
+  if (chain === '' || signature === '') return;
+  const tests = signature.split(/\s*\|\s*/).map(parseSignaturePart);
+  wrapPath(chain, (call) => {
+    if (!tests.every((test, i) => !test || test(call.args[i])) || !stackMatches(stack)) return call.proceed();
+    if (how === 'abort') throw abortError();
+    return undefined;
+  });
+};
+
+/**
+ * Pages can dodge scriptlets by creating an about:blank frame and borrowing its
+ * untouched `fetch` or `JSON`. When a frame is inserted through `chain`, this
+ * hands it the (patched) functions of the main page instead.
+ */
+const preventDomBypass: Scriptlet = (chain = '', targets = '') => {
+  if (chain === '') return;
+  const frames = 'iframe,frame,object';
+  wrapPath(chain, (call) => {
+    const inserted: Element[] = [];
+    for (const arg of call.args) {
+      if (arg instanceof Element && arg.matches(frames)) inserted.push(arg);
+      if (arg instanceof Element || arg instanceof DocumentFragment) inserted.push(...arg.querySelectorAll(frames));
+    }
+    const result: unknown = call.proceed();
+    for (const frame of inserted as HTMLIFrameElement[]) {
+      try {
+        const inner = frame.contentWindow as any;
+        if (!inner || !['about:blank', location.href].includes(inner.location.href)) continue;
+        if (targets === '') {
+          safe.defineProperty(frame, 'contentWindow', { value: window });
+          continue;
+        }
+        for (const target of targets.split(/\s+/)) {
+          const path = target.split('.');
+          const name = path.pop() ?? '';
+          const from = path.reduce((o: any, k) => o[k], window);
+          path.reduce((o: any, k) => o[k], inner)[name] = from[name];
+        }
+      } catch {
+        /* cross-origin */
+      }
+    }
+    return result;
+  });
+};
+
+const overrideElementMethod: Scriptlet = (chain = '', selector = '', disposition = '') => {
+  if (chain === '') return;
+  const value = disposition === '' ? undefined : resolveConstant(disposition);
+  wrapPath(chain, (call) => {
+    if (selector !== '' && !elementMatches(call.thisArg, selector)) return call.proceed();
+    if (disposition === 'throw') throw abortError();
+    return value === INVALID ? undefined : value;
+  });
+};
+
+const createHtml: Scriptlet = (parentSelector = '', html = '', duration = '', ...extra) => {
+  // Not in frames: the HTML may itself contain some, and this would never end.
+  if (parentSelector === '' || html === '' || window !== window.top) return;
+  const lifetime = parseInt(duration, 10);
+  let done = false;
+  const insert = () => {
+    if (done) return;
+    const parent = document.querySelector(parentSelector);
+    if (!parent) return;
+    done = true;
+    const nodes = [...new DOMParser().parseFromString(html, 'text/html').body.childNodes];
+    parent.append(...nodes.map((n) => document.adoptNode(n)));
+    if (!Number.isNaN(lifetime)) safe.setTimeout(() => nodes.forEach((n) => n.parentNode?.removeChild(n)), lifetime);
+  };
+  runAt(() => observeDom(insert, 30_000, true), parseVarargs(extra).runAt);
+};
+
+/** Ignores assignments to `innerHTML` that match. */
+const preventInnerHtml: Scriptlet = (selector = '', pattern = '') => {
+  const needle = parseNeedle(pattern);
+  const desc = safe.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+  if (!desc?.set) return;
+  const write = desc.set;
+  safe.defineProperty(Element.prototype, 'innerHTML', {
+    ...desc,
+    set(this: Element, value) {
+      const prevent = (selector === '' || elementMatches(this, selector)) && needleMatches(needle, String(value));
+      if (!prevent) write.call(this, value);
+    },
+  });
+};
+
+/** Lies about computed styles, for anti-adblock scripts that check if a bait is visible. */
+const spoofCss: Scriptlet = (selector = '', ...declarations) => {
+  if (selector === '') return;
+  const camel = (s: string) => s.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
+  const spoofed = new Map<string, string>();
+  for (let i = 0; i + 1 < declarations.length; i += 2) {
+    spoofed.set(camel(declarations[i] ?? ''), declarations[i + 1] ?? '');
+  }
+  wrapFunction(window, 'getComputedStyle', (call) => {
+    const style = call.proceed() as CSSStyleDeclaration;
+    if (!elementMatches(call.args[0], selector)) return style;
+    return new safe.Proxy(style, {
+      get(target, prop) {
+        if (prop === 'getPropertyValue') {
+          return (name: string) => spoofed.get(camel(name)) ?? target.getPropertyValue(name);
+        }
+        const value: unknown = safe.Reflect.get(target, prop);
+        if (typeof value === 'function') return value.bind(target);
+        return typeof prop === 'string' ? (spoofed.get(camel(prop)) ?? value) : value;
+      },
+    });
+  });
+  wrapPath('Element.prototype.getBoundingClientRect', (call) => {
+    const rect = call.proceed() as DOMRect;
+    if (!(spoofed.has('width') || spoofed.has('height')) || !elementMatches(call.thisArg, selector)) return rect;
+    const size = (name: string, real: number) => parseFloat(spoofed.get(name) ?? '') || real;
+    return new DOMRect(rect.x, rect.y, size('width', rect.width), size('height', rect.height));
+  });
+};
+
+const preventCanvas: Scriptlet = (contextType = '') => {
+  const needle = parseNeedle(contextType);
+  wrapPath('HTMLCanvasElement.prototype.getContext', (call) =>
+    needleMatches(needle, String(call.args[0])) ? null : call.proceed(),
+  );
+};
+
+const preventNavigation: Scriptlet = (pattern = '') => {
+  if (pattern === '') return;
+  const needle = parseNeedle(pattern === 'location.href' ? location.href : pattern);
+  const { navigation } = window as unknown as { navigation?: EventTarget };
+  navigation?.addEventListener('navigate', (event) => {
+    const { destination } = event as Event & { destination: { url: string } };
+    if (needleMatches(needle, destination.url)) event.preventDefault();
+  });
+};
+
+/** Stops pages from placing a (typically malicious) command on the clipboard. */
+const preventClipboardWrite: Scriptlet = (pattern = '') => {
+  const needle = parseNeedle(pattern);
+  wrapPath('Clipboard.prototype.writeText', (call) =>
+    needleMatches(needle, String(call.args[0])) ? Promise.resolve() : call.proceed(),
+  );
+  wrapPath('Document.prototype.execCommand', (call) => {
+    if (/^(copy|cut)$/i.test(String(call.args[0]))) {
+      const active = document.activeElement;
+      const text = active && 'value' in active ? String(active.value) : String(getSelection());
+      if (needleMatches(needle, text)) return false;
+    }
+    return call.proceed();
+  });
+};
+
+const alertBuster: Scriptlet = () => {
+  wrapFunction(window, 'alert', noop);
+};
+
+const closeWindow: Scriptlet = (pattern = '') => {
+  const subject = /^\/.*\/$/.test(pattern) ? location.href : location.pathname + location.search;
+  if (safe.reTest(patternToRegex(pattern), subject)) window.close();
+};
+
+const windowNameDefuser: Scriptlet = () => {
+  if (window === window.top) window.name = '';
+};
+
+/** Keeps a page working when a function it calls throws. */
+const callNothrow: Scriptlet = (chain = '') => {
+  if (chain === '') return;
+  wrapPath(chain, (call) => {
+    try {
+      return call.proceed();
+    } catch {
+      return undefined;
+    }
+  });
+};
+
+/** Decoys for the pop-under scripts of PopAds, which give up if they're already defined. */
+const popadsDummy: Scriptlet = () => {
+  for (const name of ['PopAds', 'popns']) {
+    try {
+      delete (window as any)[name];
+      safe.defineProperty(window, name, { value: {} });
+    } catch {
+      /* already locked */
+    }
+  }
+};
+
+/** BlockAdBlock hides its code in an `eval` with a recognisable preamble. */
+const preventBab: Scriptlet = () => {
+  const signature = [/\.bait\b/, /blockadblock|babasbm|\bbab_/i, /getElementById\('babasbm/, /visibility:\s*visible/];
+  const isDetector = (text: string) => signature.filter((re) => safe.reTest(re, text)).length >= 2;
+  wrapFunction(window, 'eval', (call) => (isDetector(String(call.args[0])) ? undefined : call.proceed()));
+  wrapFunction(window, 'setTimeout', (call) =>
+    typeof call.args[0] === 'string' && /\.bab_elementid.$/.test(call.args[0]) ? undefined : call.proceed(),
+  );
+};
+
 export const SCRIPTLETS: Record<string, Scriptlet> = {
   'set-constant': setConstant,
+  'trusted-set-constant': setConstant,
   'abort-on-property-read': abortOnPropertyRead,
   'abort-on-property-write': abortOnPropertyWrite,
   'abort-current-script': abortCurrentScript,
@@ -818,9 +1336,55 @@ export const SCRIPTLETS: Record<string, Scriptlet> = {
   'prevent-requestAnimationFrame': preventRequestAnimationFrame,
   'prevent-window-open': preventWindowOpen,
   'prevent-eval': preventEval,
-  'prevent-fetch': preventFetch,
-  'prevent-xhr': preventXhr,
+  'prevent-fetch': makePreventFetch(false),
+  'trusted-prevent-fetch': makePreventFetch(true),
+  'prevent-xhr': makePreventXhr(false),
+  'trusted-prevent-xhr': makePreventXhr(true),
   'json-prune': jsonPrune,
+  'json-prune-fetch-response': jsonPruneFetchResponse,
+  'json-prune-xhr-response': jsonPruneXhrResponse,
+  'evaldata-prune': evaldataPrune,
+  'json-edit': jsonEdit,
+  'trusted-json-edit': trustedJsonEdit,
+  'json-edit-fetch-response': jsonEditFetchResponse,
+  'trusted-json-edit-fetch-response': trustedJsonEditFetchResponse,
+  'json-edit-xhr-response': jsonEditXhrResponse,
+  'trusted-json-edit-xhr-response': trustedJsonEditXhrResponse,
+  'json-edit-fetch-request': jsonEditFetchRequest,
+  'trusted-json-edit-fetch-request': trustedJsonEditFetchRequest,
+  'jsonl-edit-fetch-response': jsonlEditFetchResponse,
+  'trusted-jsonl-edit-fetch-response': trustedJsonlEditFetchResponse,
+  'jsonl-edit-xhr-response': jsonlEditXhrResponse,
+  'trusted-jsonl-edit-xhr-response': trustedJsonlEditXhrResponse,
+  'edit-inbound-object': makeEditInboundObject(false),
+  'trusted-edit-inbound-object': makeEditInboundObject(true),
+  'edit-outbound-object': makeEditOutboundObject(false),
+  'trusted-edit-outbound-object': makeEditOutboundObject(true),
+  'edit-object-on-getter': makeEditObjectOn('get', false),
+  'trusted-edit-object-on-getter': makeEditObjectOn('get', true),
+  'edit-object-on-setter': makeEditObjectOn('set', false),
+  'trusted-edit-object-on-setter': makeEditObjectOn('set', true),
+  'trusted-replace-fetch-response': replaceFetchResponse,
+  'trusted-replace-xhr-response': replaceXhrResponse,
+  'trusted-replace-argument': replaceArgument,
+  'trusted-replace-outbound-text': replaceOutboundText,
+  'trusted-suppress-native-method': suppressNativeMethod,
+  'trusted-prevent-dom-bypass': preventDomBypass,
+  'trusted-override-element-method': overrideElementMethod,
+  'trusted-create-html': createHtml,
+  'xml-prune': xmlPrune,
+  'm3u-prune': m3uPrune,
+  'prevent-innerHTML': preventInnerHtml,
+  'spoof-css': spoofCss,
+  'prevent-canvas': preventCanvas,
+  'prevent-navigation': preventNavigation,
+  'prevent-clipboard-write': preventClipboardWrite,
+  'alert-buster': alertBuster,
+  'close-window': closeWindow,
+  'window.name-defuser': windowNameDefuser,
+  'call-nothrow': callNothrow,
+  'popads-dummy': popadsDummy,
+  'prevent-bab': preventBab,
   'set-cookie': makeSetCookie(false, false),
   'set-cookie-reload': makeSetCookie(false, true),
   'trusted-set-cookie': makeSetCookie(true, false),
@@ -833,9 +1397,10 @@ export const SCRIPTLETS: Record<string, Scriptlet> = {
   'trusted-click-element': trustedClickElement,
   'remove-attr': removeAttr,
   'remove-class': removeClass,
-  'set-attr': setAttr,
+  'set-attr': makeSetAttr(false),
+  'trusted-set-attr': makeSetAttr(true),
   'remove-node-text': removeNodeText,
-  'replace-node-text': replaceNodeText,
+  'trusted-replace-node-text': replaceNodeText,
   'href-sanitizer': hrefSanitizer,
   'refresh-defuser': refreshDefuser,
   'disable-newtab-links': disableNewtabLinks,

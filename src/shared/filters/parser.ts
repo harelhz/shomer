@@ -42,6 +42,10 @@ export interface NetworkFilter {
   redirectRule: boolean;
   /** `''` means "remove the whole query string". */
   removeparam: string | null;
+  /** `$csp=`: a policy to add to the document's own. */
+  csp: string | null;
+  /** `$permissions=`: a Permissions-Policy to add. */
+  permissions: string | null;
   elemhide: boolean;
   generichide: boolean;
   specifichide: boolean;
@@ -51,6 +55,11 @@ export interface NetworkFilter {
 export interface CosmeticFilter {
   kind: 'cosmetic';
   raw: string;
+  /**
+   * Besides hostnames, entries may be entities (`example.*`), regular
+   * expressions (`/^ads\d+\.com$/`) or ancestors (`example.com>>`, which also
+   * applies to every frame nested in example.com).
+   */
   domains: DomainList;
   selector: string;
   exception: boolean;
@@ -88,7 +97,7 @@ export interface ParseOptions {
 }
 
 const COSMETIC_RE = /^([^#]*?)(#@?[?$%]{0,2}#)(.*)$/;
-const COSMETIC_DOMAINS_RE = /^[\p{L}\p{N}.,~*_-]*$/u;
+const COSMETIC_DOMAINS_RE = /^(?:(?:~?(?:\/(?:[^/\\]|\\.)+\/|[\p{L}\p{N}.*_-]+)(?:>>)?)?\s*(?:,\s*|$))*$/u;
 const HOSTS_RE = /^(?:0\.0\.0\.0|127\.0\.0\.1|::1?|0)\s+([^\s#]+)/;
 const PLAIN_HOSTNAME_RE = /^[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)+$/i;
 const IGNORED_HOSTS = new Set([
@@ -186,10 +195,29 @@ export function parseDomainList(text: string, separator: string): DomainList | n
   return { include, exclude };
 }
 
+const DOMAIN_ENTRY_RE = /~?(?:\/(?:[^/\\]|\\.)+\/|[^,\s])+/g;
+
+/** Like `parseDomainList`, for the richer syntax cosmetic filters and scriptlets allow. */
+function parseCosmeticDomains(text: string): DomainList {
+  const include: string[] = [];
+  const exclude: string[] = [];
+  for (let entry of text.match(DOMAIN_ENTRY_RE) ?? []) {
+    const negated = entry.startsWith('~');
+    if (negated) entry = entry.slice(1);
+    // `*##.ad` is the explicit spelling of a generic filter.
+    if (entry === '*') continue;
+    if (!entry.startsWith('/')) {
+      const ancestor = entry.endsWith('>>');
+      entry = toAscii((ancestor ? entry.slice(0, -2) : entry).toLowerCase()) + (ancestor ? '>>' : '');
+    }
+    (negated ? exclude : include).push(entry);
+  }
+  return { include, exclude };
+}
+
 function parseCosmetic(raw: string, domainPart: string, separator: string, body: string): ParsedFilter {
   const exception = separator.includes('@');
-  const domains = parseDomainList(domainPart, ',');
-  if (domains === null) return unsupported(raw, 'regex-domain');
+  const domains = parseCosmeticDomains(domainPart);
   const hasDomains = domains.include.length > 0;
 
   if (separator.includes('%')) return unsupported(raw, 'adguard-js');
@@ -205,6 +233,12 @@ function parseCosmetic(raw: string, domainPart: string, separator: string, body:
     return { kind: 'scriptlet', raw, domains, exception, name, args };
   }
 
+  // uBO on Firefox can cut `<script>` elements out of the HTML before it's
+  // parsed. Emptying them before they run has the same effect.
+  const inlineScript = /^\^script:has-text\((.+)\)$/.exec(body)?.[1];
+  if (inlineScript !== undefined && !inlineScript.includes(':has-text(') && hasDomains) {
+    return { kind: 'scriptlet', raw, domains, exception, name: 'remove-node-text', args: ['script', inlineScript] };
+  }
   if (body.startsWith('^')) return unsupported(raw, 'html-filtering');
 
   let selector = body.trim();
@@ -218,9 +252,11 @@ function parseCosmetic(raw: string, domainPart: string, separator: string, body:
   }
 
   if (selector.includes(':-abp-properties(')) return unsupported(raw, 'abp-properties');
-  if (!isSafeSelector(selector)) return unsupported(raw, 'unsafe-selector');
 
+  // Procedural selectors are evaluated by the content script, never injected.
   const procedural = isProceduralSelector(selector);
+  if (!procedural && !isSafeSelector(selector)) return unsupported(raw, 'unsafe-selector');
+
   if ((procedural || selector.includes(':style(')) && !hasDomains && !exception) {
     return unsupported(raw, 'generic-procedural');
   }
@@ -261,32 +297,47 @@ export function isSafeSelector(selector: string): boolean {
 }
 
 /**
- * Splits scriptlet arguments on unescaped commas, trimming whitespace and
- * stripping one level of matching quotes, as uBO does.
+ * Splits scriptlet arguments the way uBO does. An argument wrapped in quotes or
+ * backticks may contain commas; elsewhere a literal comma is written `\\,`.
  */
 export function splitScriptletArgs(text: string): string[] {
   const args: string[] = [];
-  let current = '';
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (c === '\\' && text[i + 1] === ',') {
-      current += ',';
-      i++;
-    } else if (c === ',') {
-      args.push(current);
-      current = '';
-    } else {
-      current += c;
+  let i = 0;
+  while (i <= text.length) {
+    while (text[i] === ' ') i++;
+    const quote = text[i];
+    if (quote === '"' || quote === "'" || quote === '`') {
+      const end = closingQuote(text, i);
+      if (end !== -1) {
+        args.push(
+          text
+            .slice(i + 1, end)
+            .replaceAll(`\\${quote}`, quote)
+            .replaceAll('\\,', ','),
+        );
+        i = end + 1;
+        while (text[i] === ' ') i++;
+        i++; // the comma
+        if (i > text.length) return args;
+        continue;
+      }
     }
+    let end = i;
+    while (end < text.length && text[end] !== ',') end += text[end] === '\\' ? 2 : 1;
+    args.push(text.slice(i, end).replaceAll('\\,', ',').trim());
+    i = end + 1;
   }
-  args.push(current);
-  return args.map((a) => {
-    const t = a.trim();
-    if (t.length >= 2 && (t[0] === '"' || t[0] === "'" || t[0] === '`') && t[t.length - 1] === t[0]) {
-      return t.slice(1, -1);
-    }
-    return t;
-  });
+  return args;
+}
+
+/** Index of the quote that ends the argument starting at `start`, or -1 if it isn't a quoted argument. */
+function closingQuote(text: string, start: number): number {
+  const quote = text[start];
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === '\\') i++;
+    else if (text[i] === quote && /^\s*(,|$)/.test(text.slice(i + 1))) return i;
+  }
+  return -1;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -313,6 +364,7 @@ const TYPE_OPTIONS: Record<string, NetworkTypeToken> = {
   document: 'document',
   doc: 'document',
   popup: 'popup',
+  popunder: 'popup',
   all: 'all',
 };
 
@@ -320,12 +372,9 @@ const METHODS = new Set<RequestMethod>(['connect', 'delete', 'get', 'head', 'opt
 
 /** Options we recognise but cannot express in declarativeNetRequest. */
 const UNSUPPORTED_OPTIONS = new Set([
-  'csp',
   'header',
-  'permissions',
   'inline-script',
   'inline-font',
-  'popunder',
   'cname',
   'urlskip',
   'replace',
@@ -357,6 +406,13 @@ const OPTION_TOKEN_RE = /^~?[a-z0-9_-]+(=.*)?$/i;
  * an option list.
  */
 function findOptionsStart(text: string): number {
+  if (text.startsWith('/')) {
+    // `/re/$options`, where an option may itself hold a regex that ends in `$/`.
+    for (let i = text.indexOf('/$', 1); i !== -1; i = text.indexOf('/$', i + 1)) {
+      const first = text.slice(i + 2).split(',', 1)[0] ?? '';
+      if (text[i - 1] !== '\\' && OPTION_TOKEN_RE.test(first)) return i + 1;
+    }
+  }
   // Note that a filter may consist of options only, e.g. `$script,domain=example.com`.
   let i = text.lastIndexOf('$');
   while (i >= 0) {
@@ -393,6 +449,8 @@ function parseNetwork(raw: string): ParsedFilter {
     redirect: null,
     redirectRule: false,
     removeparam: null,
+    csp: null,
+    permissions: null,
     elemhide: false,
     generichide: false,
     specifichide: false,
@@ -406,14 +464,12 @@ function parseNetwork(raw: string): ParsedFilter {
     if (error) return unsupported(raw, error);
   }
 
+  // Like uBO, treat a bare hostname as a hostname, not as a substring.
+  if (optionsStart === -1 && PLAIN_HOSTNAME_RE.test(text)) filter.pattern = `||${text}^`;
+
   const p = filter.pattern;
   if (p.length > 2 && p.startsWith('/') && p.endsWith('/')) {
     filter.regex = p.slice(1, -1);
-  }
-
-  if (filter.types) {
-    const meaningful = filter.types.filter((t) => t !== 'popup');
-    if (meaningful.length === 0) return unsupported(raw, 'popup');
   }
 
   const cosmeticOnly = filter.elemhide || filter.generichide || filter.specifichide;
@@ -512,6 +568,13 @@ function parseNetworkOptions(optionText: string, f: NetworkFilter): string | nul
         if (negated) return 'removeparam-negated';
         f.removeparam = value;
         break;
+      case 'csp':
+        f.csp = value;
+        break;
+      case 'permissions':
+        // uBO separates directives with `|` because `,` separates options.
+        f.permissions = value.replaceAll('|', ', ');
+        break;
       case 'elemhide':
       case 'ehide':
         f.elemhide = true;
@@ -536,18 +599,44 @@ function parseNetworkOptions(optionText: string, f: NetworkFilter): string | nul
   return null;
 }
 
+/** Different spellings of the same option, so that `$badfilter` recognises them. */
+const OPTION_ALIASES: Record<string, string> = {
+  '3p': 'third-party',
+  '~1p': 'third-party',
+  '~first-party': 'third-party',
+  '1p': '~third-party',
+  '~3p': '~third-party',
+  'first-party': '~third-party',
+  xhr: 'xmlhttprequest',
+  css: 'stylesheet',
+  frame: 'subdocument',
+  doc: 'document',
+  from: 'domain',
+  beacon: 'ping',
+  ghide: 'generichide',
+  ehide: 'elemhide',
+  shide: 'specifichide',
+};
+
 /**
  * Canonical text of a filter with `$badfilter` removed, used to match a
  * `$badfilter` line with the filter it cancels.
  */
 export function badfilterKey(raw: string): string {
   const optionsStart = findOptionsStart(raw);
-  if (optionsStart === -1) return raw;
+  if (optionsStart === -1) return PLAIN_HOSTNAME_RE.test(raw) ? `||${raw.toLowerCase()}^` : raw;
   const options = raw
     .slice(optionsStart + 1)
     .split(',')
     .map((o) => o.trim())
     .filter((o) => o !== '' && o.toLowerCase() !== 'badfilter')
+    .map((o) => {
+      const [, not = '', name = '', value] = /^(~?)([^=]*)(?:=(.*))?$/.exec(o) ?? [];
+      const option = (not + name).toLowerCase();
+      const canonical = OPTION_ALIASES[option] ?? not + (OPTION_ALIASES[name.toLowerCase()] ?? name.toLowerCase());
+      if (value === undefined) return canonical;
+      return `${canonical}=${canonical === 'domain' ? value.split('|').sort().join('|') : value}`;
+    })
     .sort();
   const pattern = raw.slice(0, optionsStart);
   return options.length ? `${pattern}$${options.join(',')}` : pattern;

@@ -98,6 +98,10 @@ export function toText(value: unknown): string {
  * Runs `leaf(owner, prop)` on the object at the end of a dotted property
  * chain, even if intermediate objects don't exist yet: setters are installed
  * on the missing links and the chain is resumed once the page assigns them.
+ *
+ * Several scriptlets may trap different properties of the same missing object
+ * (`playerResponse.adSlots`, `playerResponse.playerAds`), so a link that already
+ * has an accessor is wrapped, not skipped.
  */
 export function onPropertyChain(root: any, chain: string, leaf: (owner: any, prop: string) => void): void {
   const dot = chain.indexOf('.');
@@ -112,22 +116,135 @@ export function onPropertyChain(root: any, chain: string, leaf: (owner: any, pro
   if (isObject(current)) onPropertyChain(current, rest, leaf);
 
   const desc = safe.getOwnPropertyDescriptor(root, prop);
-  if (desc && (!desc.configurable || desc.get || desc.set)) return;
+  if (desc && !desc.configurable) return;
+  const accessor = desc?.get || desc?.set ? desc : undefined;
   try {
     safe.defineProperty(root, prop, {
       configurable: true,
       enumerable: desc?.enumerable ?? true,
       get() {
-        return current;
+        return accessor ? accessor.get?.call(this) : current;
       },
       set(v) {
-        current = v;
+        if (accessor) accessor.set?.call(this, v);
+        else current = v;
         if (isObject(v)) onPropertyChain(v, rest, leaf);
       },
     });
   } catch {
     /* non-extensible object */
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Function wrapping                                                            */
+/* -------------------------------------------------------------------------- */
+
+export interface Call {
+  /** Undefined for `new` calls. */
+  thisArg: any;
+  args: any[];
+  /** Runs the original with the (possibly modified) `thisArg` and `args`. */
+  proceed(): any;
+}
+
+const nativeToString = Function.prototype.toString;
+const originals = new WeakMap<object, (...args: any[]) => any>();
+
+/** Makes wrapped functions stringify like the ones they replace. */
+function disguise(proxy: object, original: (...args: any[]) => any): void {
+  if (Function.prototype.toString === nativeToString) {
+    const patched = new Proxy(nativeToString, {
+      apply(target, thisArg, args) {
+        let fn = thisArg;
+        while (originals.has(fn)) fn = originals.get(fn);
+        return Reflect.apply(target, fn, args);
+      },
+    });
+    originals.set(patched, nativeToString);
+    Function.prototype.toString = patched;
+  }
+  originals.set(proxy, original);
+}
+
+/** Replaces `owner[name]` with a function that calls `handler` instead. */
+export function wrapFunction(owner: any, name: string, handler: (call: Call) => any): void {
+  const original = owner?.[name];
+  if (typeof original !== 'function') return;
+  const proxy = new safe.Proxy(original, {
+    apply(target, thisArg, args) {
+      const call: Call = { thisArg, args, proceed: () => safe.Reflect.apply(target, call.thisArg, call.args) };
+      return handler(call);
+    },
+    construct(target, args, newTarget) {
+      const call: Call = {
+        thisArg: undefined,
+        args,
+        proceed: () => safe.Reflect.construct(target, call.args, newTarget === proxy ? target : newTarget),
+      };
+      return handler(call) ?? {};
+    },
+  });
+  disguise(proxy, original);
+  try {
+    owner[name] = proxy;
+    if (owner[name] === proxy) return;
+  } catch {
+    /* read-only: fall through */
+  }
+  try {
+    safe.defineProperty(owner, name, { value: proxy, configurable: true, writable: true });
+  } catch {
+    /* non-configurable */
+  }
+}
+
+/** `wrapFunction` for a dotted path such as `Node.prototype.appendChild`. */
+export function wrapPath(path: string, handler: (call: Call) => any): void {
+  const parts = path.split('.');
+  const name = parts.pop() ?? '';
+  let owner: any = window;
+  for (const part of parts) {
+    owner = owner?.[part];
+    if (owner === undefined || owner === null) return;
+  }
+  wrapFunction(owner, name, handler);
+}
+
+/** Trailing `name, value` pairs, as in `…, condition, /ads/, runAt, load`. */
+export function parseVarargs(args: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (let i = 0; i + 1 < args.length; i += 2) out[args[i] ?? ''] = args[i + 1] ?? '';
+  return out;
+}
+
+/**
+ * The current call stack in the form uBO's filters expect: one tab-separated
+ * line, with the page's own URL written as `inlineScript`.
+ */
+export function describeStack(): string {
+  const here = location.href.replace(/#.*$/, '');
+  const lines: string[] = [];
+  for (const line of (new safe.Error().stack ?? '').split('\n')) {
+    if (/(chrome|moz|safari-web)-extension:\/\//.test(line)) continue;
+    const m = /(.*?@)?(\S+)(:\d+):\d+\)?$/.exec(line);
+    if (!m?.[2]) continue;
+    let url = m[2].replace(/^\(/, '');
+    if (url === here) url = 'inlineScript';
+    else if (url.startsWith('<anonymous>')) url = 'injectedScript';
+    const fn =
+      m[1]?.slice(0, -1) ??
+      line
+        .slice(0, m.index)
+        .trim()
+        .replace(/^at\s+/, '');
+    lines.push(` ${`${fn} ${url}${m[3]}:1`.trim()}`);
+  }
+  return [`stackDepth:${lines.length}`, ...lines].join('\t');
+}
+
+export function stackMatches(pattern: string | undefined): boolean {
+  return !pattern || needleMatches(parseNeedle(pattern), describeStack());
 }
 
 /** Runs `fn` once the DOM is parsed (or immediately if it already is). */
@@ -137,6 +254,13 @@ export function onDomReady(fn: () => void): void {
   } else {
     fn();
   }
+}
+
+/** Runs `fn` when the document reaches `state` (`interactive`, `complete`, …), or now if unspecified. */
+export function runAt(fn: () => void, state: string | undefined): void {
+  if (!state || state === 'loading' || document.readyState === 'complete') fn();
+  else if (['interactive', 'end', '2'].includes(state)) onDomReady(fn);
+  else window.addEventListener('load', fn, { once: true });
 }
 
 /**

@@ -65,9 +65,13 @@ export interface RulesetMeta {
   /** Which module owns the ruleset; toggling the module toggles it. */
   module: ModuleId | 'privacy';
   defaultEnabled: boolean;
+  /** Regional lists are switched on for people who read the language or live where it's spoken. */
+  region?: { languages: string[]; timeZones: string[] };
   homepage?: string;
   license?: string;
 }
+
+const UASSETS = { homepage: 'https://github.com/uBlockOrigin/uAssets', license: 'GPL-3.0' };
 
 export const RULESETS: readonly RulesetMeta[] = [
   {
@@ -102,8 +106,23 @@ export const RULESETS: readonly RulesetMeta[] = [
     description: 'Filters maintained by the uBlock Origin team, including anti-adblock defusers.',
     module: 'adblock',
     defaultEnabled: true,
-    homepage: 'https://github.com/uBlockOrigin/uAssets',
-    license: 'GPL-3.0',
+    ...UASSETS,
+  },
+  {
+    id: 'ublock-quick-fixes',
+    name: 'uBlock filters – Quick fixes',
+    description: 'Fast-moving fixes for sites that change often, YouTube above all.',
+    module: 'adblock',
+    defaultEnabled: true,
+    ...UASSETS,
+  },
+  {
+    id: 'ublock-unbreak',
+    name: 'uBlock filters – Unbreak',
+    description: 'Exceptions for sites that other filters would break.',
+    module: 'adblock',
+    defaultEnabled: true,
+    ...UASSETS,
   },
   {
     id: 'ublock-privacy',
@@ -111,8 +130,24 @@ export const RULESETS: readonly RulesetMeta[] = [
     description: 'Extra privacy filters from the uBlock Origin team.',
     module: 'adblock',
     defaultEnabled: true,
-    homepage: 'https://github.com/uBlockOrigin/uAssets',
-    license: 'GPL-3.0',
+    ...UASSETS,
+  },
+  {
+    id: 'ublock-badware',
+    name: 'uBlock filters – Badware risks',
+    description: 'Blocks scam, phishing and malware sites.',
+    module: 'adblock',
+    defaultEnabled: true,
+    ...UASSETS,
+  },
+  {
+    id: 'urlhaus',
+    name: 'Online Malicious URL Blocklist',
+    description: 'Addresses that are distributing malware right now, from abuse.ch URLhaus.',
+    module: 'adblock',
+    defaultEnabled: true,
+    homepage: 'https://gitlab.com/malware-filter/urlhaus-filter',
+    license: 'CC0-1.0 / MIT',
   },
   {
     id: 'peter-lowe',
@@ -129,8 +164,69 @@ export const RULESETS: readonly RulesetMeta[] = [
     description: 'Blocks or auto-rejects cookie consent pop-ups on thousands of sites.',
     module: 'cookies',
     defaultEnabled: true,
-    homepage: 'https://github.com/uBlockOrigin/uAssets',
-    license: 'GPL-3.0',
+    ...UASSETS,
+  },
+  {
+    id: 'annoyances',
+    name: 'uBlock filters – Annoyances',
+    description: 'Newsletter pop-ups, “use our app” banners, disabled right-click and similar nuisances.',
+    module: 'adblock',
+    defaultEnabled: false,
+    ...UASSETS,
+  },
+  {
+    id: 'region-he',
+    name: 'EasyList Hebrew',
+    description: 'Ads on Hebrew-language sites.',
+    module: 'adblock',
+    defaultEnabled: false,
+    region: { languages: ['he', 'iw'], timeZones: ['Asia/Jerusalem', 'Asia/Tel_Aviv'] },
+    homepage: 'https://github.com/easylist/EasyListHebrew',
+  },
+  {
+    id: 'region-ar',
+    name: 'Liste AR',
+    description: 'Ads on Arabic-language sites.',
+    module: 'adblock',
+    defaultEnabled: false,
+    region: { languages: ['ar'], timeZones: [] },
+    homepage: 'https://github.com/easylist/listear',
+  },
+  {
+    id: 'region-de',
+    name: 'EasyList Germany',
+    description: 'Ads on German-language sites.',
+    module: 'adblock',
+    defaultEnabled: false,
+    region: { languages: ['de'], timeZones: ['Europe/Berlin', 'Europe/Vienna'] },
+    homepage: 'https://github.com/easylist/easylistgermany',
+  },
+  {
+    id: 'region-fr',
+    name: 'Liste FR',
+    description: 'Ads on French-language sites.',
+    module: 'adblock',
+    defaultEnabled: false,
+    region: { languages: ['fr'], timeZones: ['Europe/Paris'] },
+    homepage: 'https://github.com/easylist/listefr',
+  },
+  {
+    id: 'region-pl',
+    name: 'Polish ad filters',
+    description: 'Ads on Polish-language sites.',
+    module: 'adblock',
+    defaultEnabled: false,
+    region: { languages: ['pl'], timeZones: ['Europe/Warsaw'] },
+    homepage: 'https://github.com/MajkiIT/polish-ads-filter',
+  },
+  {
+    id: 'region-zh',
+    name: 'EasyList China',
+    description: 'Ads on Chinese-language sites.',
+    module: 'adblock',
+    defaultEnabled: false,
+    region: { languages: ['zh'], timeZones: ['Asia/Shanghai'] },
+    homepage: 'https://github.com/easylist/easylistchina',
   },
   {
     id: 'url-cleaning',

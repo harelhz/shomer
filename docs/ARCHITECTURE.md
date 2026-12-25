@@ -69,7 +69,9 @@ Every message between components is declared once in `src/shared/messages.ts` as
 
 ### Parsing
 
-`parser.ts` turns each line into a typed AST: `network`, `cosmetic`, `scriptlet`, `hosts` or `unsupported` (with a reason). It handles ABP and uBO syntax: `||`, `|`, `^`, `*`, regex filters, `@@` exceptions, and the options that matter — resource types and their uBO aliases (`xhr`, `frame`, `css`, `1p`, `3p`…), `domain=`/`from=`, `to=`, `denyallow=`, `method=`, `important`, `match-case`, `redirect=`, `removeparam=`, `badfilter`, `document`, `elemhide`/`generichide`/`specifichide`. Options that MV3 can't express (`csp=`, `replace=`, `popup`, `header=`…) produce an `unsupported` result rather than a silently wrong rule.
+`parser.ts` turns each line into a typed AST: `network`, `cosmetic`, `scriptlet`, `hosts` or `unsupported` (with a reason). It handles ABP and uBO syntax: `||`, `|`, `^`, `*`, regex filters, `@@` exceptions, and the options that matter — resource types and their uBO aliases (`xhr`, `frame`, `css`, `1p`, `3p`…), `domain=`/`from=`, `to=`, `denyallow=`, `method=`, `important`, `match-case`, `redirect=`, `removeparam=`, `redirect-rule=`, `csp=`, `permissions=`, `popup`, `badfilter`, `document`, `elemhide`/`generichide`/`specifichide`. Options that MV3 can't express (`replace=`, `header=`, `urlskip=`…) produce an `unsupported` result rather than a silently wrong rule.
+
+Before parsing, `preprocess.ts` resolves uBO's directives: `!#include` pulls in the sub-lists that make up most of "uBlock filters", and `!#if` picks the lines meant for this browser. Rulesets are therefore compiled once per browser.
 
 ### Compiling to DNR
 
@@ -77,13 +79,15 @@ Every message between components is declared once in `src/shared/messages.ts` as
 
 - `||example.com^` becomes `requestDomains: ["example.com"]` rather than a `urlFilter`: it is faster to match and can be merged.
 - Other patterns become `urlFilter` (DNR uses the same `||`/`|`/`^`/`*` syntax), always with an explicit `isUrlFilterCaseSensitive`.
-- Regex filters are kept only if they are RE2-compatible (no look-around, no back-references, bounded length), capped at 1,000 per ruleset.
+- Regex filters are kept only if the target browser can run them. Chrome refuses to load an extension with a static regex over RE2's memory budget, so `scripts/regex-support.ts` estimates the cost at build time, erring on the side of dropping.
+- Entities (`example.*`) are expanded to the public suffixes in `data/entity-suffixes.ts`.
+- `$redirect-rule` applies only to requests that are blocked anyway. DNR can't express that, so it becomes a redirect only where another filter blocks the same pattern. When the filter covers a whole site, it is limited to the most common ad hosts.
 - Options-only negated types (`$~image`) get `main_frame` added to `excludedResourceTypes`, because DNR would otherwise match top-level navigations, which ABP filters never do.
-- **Safety checks**: a `$domain=` list that contains only entities (`example.*`) is rejected instead of becoming a global filter, and a rule that would match every request is rejected.
+- **Safety checks**: a `$domain=` list with no usable entry is rejected instead of becoming a global filter, and a rule that would match every request is rejected.
 
 ### Optimising
 
-`optimizeRules` merges rules that differ only in `requestDomains` (or only in `initiatorDomains`). This is sound because both are "any of" lists ANDed with the rest of the condition: `(rest ∧ D₁) ∨ (rest ∧ D₂) ≡ rest ∧ (D₁ ∨ D₂)`. Exclusion lists don't have that property, so they're part of the merge key. Subdomains already covered by a parent in the same list are pruned. On the bundled lists this turns about 120,000 network filters into about 15,000 rules. That matters because Chrome's static rule quota is shared by every extension in a profile.
+`optimizeRules` merges rules that differ only in `requestDomains` (or only in `initiatorDomains`). This is sound because both are "any of" lists ANDed with the rest of the condition: `(rest ∧ D₁) ∨ (rest ∧ D₂) ≡ rest ∧ (D₁ ∨ D₂)`. Exclusion lists don't have that property, so they're part of the merge key. Subdomains already covered by a parent in the same list are pruned. On the bundled lists this turns about 137,000 network filters into about 21,000 rules. That matters because Chrome's static rule quota is shared by every extension in a profile.
 
 The compiler is deterministic, so builds are reproducible.
 
@@ -124,15 +128,19 @@ CSS is injected with `scripting.insertCSS({ origin: 'USER' })`. User-origin `!im
 
 **Procedural** filters (`:has-text()`, `:upward()`, `:matches-css()`, `:xpath()`, `:remove()`…) are parsed by `content/procedural.ts` into a pipeline of operations and re-evaluated on DOM mutations, throttled to at most five runs per second.
 
+## Pop-ups
+
+DNR can't tell a pop-up from a normal navigation, so `background/popups.ts` handles `$popup` filters. When a page opens a tab, the addresses it visits in its first 10 seconds are checked, and the tab is closed on a match. Tabs the user opens aren't watched.
+
 ## Scriptlets
 
 Scriptlets must run before any page script, in the page's own JavaScript world. Messaging the background on page load is too late, and MV3 forbids injecting code strings. So:
 
 1. At build time, each list's scriptlet filters are compiled into a table `hostname → [[name, ...args]]` plus exceptions.
 2. `build.ts` bundles `scriptlets/runtime.ts` once per list with that table inlined.
-3. The background registers each bundle with `scripting.registerContentScripts({ world: 'MAIN', runAt: 'document_start' })`, matching only the hostnames in its table (about 14,000 patterns in total). Per-site switches become `excludeMatches`.
+3. The background registers each bundle with `scripting.registerContentScripts({ world: 'MAIN', runAt: 'document_start' })`, matching only the hostnames in its table (about 27,000 patterns in total). Filters that match patterns cannot express (`example.*`, regexes) go into a second, much smaller bundle that runs everywhere and checks the hostname itself. Per-site switches become `excludeMatches`.
 
-The library implements 36 scriptlets with uBO's names and argument conventions (`set-constant`, `abort-on-property-read`, `abort-current-script`, `json-prune`, `prevent-fetch`, `trusted-click-element`, …). Built-ins are captured at load time so a page can't sabotage a scriptlet later by monkey-patching `RegExp.prototype.test`. Cookie and storage scriptlets only write values from a short safe list (`accepted`, `false`, small integers…), unless they're `trusted-*` ones from the bundled lists, so a filter can't plant an identifier in a site's storage.
+The library implements 84 scriptlets with uBO's names and argument conventions (`set-constant`, `abort-on-property-read`, `abort-current-script`, `json-prune`, `prevent-fetch`, `trusted-click-element`, …). Built-ins are captured at load time so a page can't sabotage a scriptlet later by monkey-patching `RegExp.prototype.test`. Cookie and storage scriptlets only write values from a short safe list (`accepted`, `false`, small integers…), unless they're `trusted-*` ones from the bundled lists, so a filter can't plant an identifier in a site's storage.
 
 ## Tracker learning
 
@@ -216,12 +224,21 @@ The e2e suite found two bugs that unit tests couldn't have:
 
 For the bundled lists, on a laptop:
 
-|                                  |                                                               |
-| -------------------------------- | ------------------------------------------------------------- |
-| Filters processed                | ~156,000                                                      |
-| Converted                        | 97.7% (unsupported: mostly `$popup`, which MV3 can't express) |
-| Static DNR rules                 | ~15,000 (of the 330,000 global quota)                         |
-| Lowly / highly generic selectors | ~13,200 / ~450                                                |
-| Scriptlet hostname patterns      | ~14,700                                                       |
-| Full list compile                | ~3 s                                                          |
-| Packaged extension               | ~1.8 MiB zipped                                               |
+|                    |                                       |
+| ------------------ | ------------------------------------- |
+| Filters processed  | ~184,000                              |
+| Converted          | 99.6% on Chrome                       |
+| Static DNR rules   | ~21,000 (of the 330,000 global quota) |
+| Full list compile  | ~3 s                                  |
+| Packaged extension | ~3.8 MiB zipped                       |
+
+### Comparison with uBlock Origin
+
+`scripts/benchmark.ts` replays recorded requests through the built extension, using Chrome's own `declarativeNetRequest.testMatchOutcome`, and through uBlock Origin's engine (`@gorhill/ubo-core`) with uBO's default lists. With 16,000 requests from 946 sites, sampled from [Brave's test data](https://github.com/brave/adblock-rust/blob/master/data/requests.json):
+
+|                             | Shomer 1.0.1 | Shomer 1.1.0 |
+| --------------------------- | ------------ | ------------ |
+| Blocked, of what uBO blocks | 98.39%       | 99.33%       |
+| Blocked, of what uBO allows | 2.45%        | 0.05%        |
+
+The recording is from around 2019, so this shows how faithfully filters are translated, not how many of today's ads are caught. It covers network requests only: element hiding, scriptlets and pop-ups aren't measured.

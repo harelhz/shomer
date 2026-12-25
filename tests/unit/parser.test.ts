@@ -75,13 +75,17 @@ describe('parseFilter: network filters', () => {
   });
 
   it('rejects options it cannot express', () => {
-    expect(parseFilter('||x.com^$csp=script-src none')).toMatchObject({ kind: 'unsupported', reason: 'option:csp' });
-    expect(parseFilter('||x.com^$popup')).toMatchObject({ kind: 'unsupported', reason: 'popup' });
+    expect(parseFilter('||x.com^$replace=/a/b/')).toMatchObject({ kind: 'unsupported', reason: 'option:replace' });
     expect(parseFilter('||x.com^$frobnicate')).toMatchObject({
       kind: 'unsupported',
       reason: 'unknown-option:frobnicate',
     });
     expect(parseFilter('||x.com^$domain=/re/')).toMatchObject({ kind: 'unsupported', reason: 'regex-domain' });
+  });
+
+  it('is not confused by a regex among the options', () => {
+    expect(parseFilter('/\\.js\\?n=\\d+$/$script,ipaddress=/^1$/')).toMatchObject({ reason: 'option:ipaddress' });
+    expect(network('/a$/$script')).toMatchObject({ regex: 'a$', types: ['script'] });
   });
 
   it('only allows cosmetic options on exceptions', () => {
@@ -128,7 +132,7 @@ describe('parseFilter: cosmetic filters', () => {
   it('refuses generic procedural filters and unsafe selectors', () => {
     expect(parseFilter('##div:has-text(ad)')).toMatchObject({ kind: 'unsupported', reason: 'generic-procedural' });
     expect(parseFilter('example.com##a[href="x"')).toMatchObject({ kind: 'unsupported', reason: 'unsafe-selector' });
-    expect(parseFilter('example.com##^script:has-text(x)')).toMatchObject({
+    expect(parseFilter('example.com##^script[src]')).toMatchObject({
       kind: 'unsupported',
       reason: 'html-filtering',
     });
@@ -136,6 +140,28 @@ describe('parseFilter: cosmetic filters', () => {
 
   it('does not confuse URL fragments with cosmetic separators', () => {
     expect(parseFilter('||example.com/#ad')?.kind).toBe('network');
+  });
+});
+
+describe('parseFilter: extended domain syntax', () => {
+  const domains = (line: string) => {
+    const f = parseFilter(line);
+    if (f?.kind !== 'cosmetic' && f?.kind !== 'scriptlet') throw new Error(`Unexpected ${f?.kind}`);
+    return f.domains;
+  };
+
+  it('accepts entities, regular expressions and ancestors', () => {
+    expect(domains('/^ads\\d{1,2}\\.com$/,example.*##.ad').include).toEqual(['/^ads\\d{1,2}\\.com$/', 'example.*']);
+    expect(domains('Site.com>>,~other.com##+js(nowoif)')).toEqual({ include: ['site.com>>'], exclude: ['other.com'] });
+    expect(domains('*##.ad').include).toEqual([]);
+  });
+
+  it('turns script-removing HTML filters into a scriptlet', () => {
+    expect(parseFilter('example.com##^script:has-text(/ads?/)')).toMatchObject({
+      kind: 'scriptlet',
+      name: 'remove-node-text',
+      args: ['script', '/ads?/'],
+    });
   });
 });
 
@@ -157,9 +183,11 @@ describe('parseFilter: scriptlets', () => {
   });
 
   it('splits arguments with escapes and quotes', () => {
-    // Commas split even inside quotes (as in uBO); only `\,` is a literal comma.
-    expect(splitScriptletArgs("a, 'b, c', d\\, e ,  f")).toEqual(['a', "'b", "c'", 'd, e', 'f']);
-    expect(splitScriptletArgs('"x,y"')).toEqual(['"x', 'y"']);
+    expect(splitScriptletArgs("a, 'b, c', d\\, e ,  f")).toEqual(['a', 'b, c', 'd, e', 'f']);
+    expect(splitScriptletArgs('"x,y"')).toEqual(['x,y']);
+    // Quotes in the middle of an argument are ordinary characters.
+    expect(splitScriptletArgs('a"b, c"d')).toEqual(['a"b', 'c"d']);
+    expect(splitScriptletArgs('a, , b')).toEqual(['a', '', 'b']);
     expect(splitScriptletArgs('"quoted"')).toEqual(['quoted']);
   });
 });

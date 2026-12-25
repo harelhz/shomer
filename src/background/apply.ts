@@ -10,6 +10,7 @@ import { createSerialQueue, debounce } from '../shared/util';
 import { invalidateCosmetics, setCustomCosmetics } from './cosmetics';
 import { buildDynamicRules } from './dynamic-rules';
 import { learnedRulesInput } from './learning';
+import { setCustomPopups } from './popups';
 import { applyStaticRulesets } from './rulesets';
 import { syncScripts } from './scripts';
 import { setLastError, state } from './state';
@@ -31,7 +32,24 @@ export function compileCustomFilters(text: string): CompiledList {
 
 export let dynamicRuleCount = 0;
 
-async function applyDynamicRules(customRules: DnrRuleDraft[]): Promise<void> {
+/** One regex the browser doesn't support would make it reject every dynamic rule. */
+async function withoutUnsupportedRegexes(rules: DnrRuleDraft[]): Promise<DnrRuleDraft[]> {
+  const supported = await Promise.all(
+    rules.map(async ({ condition }) => {
+      if (condition.regexFilter === undefined) return true;
+      const options = { regex: condition.regexFilter, isCaseSensitive: condition.isUrlFilterCaseSensitive };
+      return (await chrome.declarativeNetRequest.isRegexSupported(options)).isSupported;
+    }),
+  );
+  const kept = rules.filter((_, i) => supported[i]);
+  if (kept.length < rules.length) {
+    setLastError(`${rules.length - kept.length} of your filters use a regular expression this browser can't run.`);
+  }
+  return kept;
+}
+
+async function applyDynamicRules(allCustomRules: DnrRuleDraft[]): Promise<void> {
+  const customRules = await withoutUnsupportedRegexes(allCustomRules);
   const { rules, dropped } = buildDynamicRules({ settings: state.settings, learned: learnedRulesInput(), customRules });
   const existing = await chrome.declarativeNetRequest.getDynamicRules();
   await chrome.declarativeNetRequest.updateDynamicRules({
@@ -68,6 +86,7 @@ export function applyAll(): Promise<void> {
     const custom = compileCustomFilters(settings.customFilters);
     setCustomCosmetics(custom.cosmetic);
     invalidateCosmetics();
+    setCustomPopups(custom.popups);
     const steps: [string, () => Promise<void>][] = [
       ['rulesets', () => applyStaticRulesets(settings)],
       ['dynamic rules', () => applyDynamicRules(custom.rules)],

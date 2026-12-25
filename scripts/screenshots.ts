@@ -18,7 +18,9 @@ mkdirSync(OUT, { recursive: true });
 const server = await startServer();
 const profile = mkdtempSync(join(tmpdir(), 'shomer-shots-'));
 const context = await chromium.launchPersistentContext(profile, {
-  channel: 'chromium',
+  // SHOMER_CHROMIUM points at a browser other than the one Playwright downloads.
+  ...(process.env.SHOMER_CHROMIUM ? { executablePath: process.env.SHOMER_CHROMIUM } : { channel: 'chromium' }),
+  deviceScaleFactor: 2,
   headless: true,
   args: [
     `--disable-extensions-except=${EXTENSION}`,
@@ -36,35 +38,31 @@ for (const site of ['site-a.test', 'site-b.test', 'site-c.test']) {
   await p.goto(server.url(site, '/tracker.html'));
   await p.close();
 }
-for (const scheme of ['light', 'dark'] as const) {
-  const page = await context.newPage();
-  await page.goto(server.url('news.test', '/ads.html'));
-  await page.goto(server.url('fp.test', '/fingerprint.html'));
-  await page.evaluate(() => (window as unknown as { fp: { dataUrl(): string } }).fp.dataUrl());
-  await page.goto(server.url('news.test', '/ads.html'));
-  await new Promise((r) => setTimeout(r, 500));
-  const tabId = await worker.evaluate(async (url) => (await chrome.tabs.query({ url }))[0]?.id, page.url());
+const page = await context.newPage();
+await page.goto(server.url('news.test', '/ads.html'));
+await page.goto(server.url('fp.test', '/fingerprint.html'));
+await page.evaluate(() => (window as unknown as { fp: { dataUrl(): string } }).fp.dataUrl());
+await page.goto(server.url('news.test', '/ads.html'));
+await new Promise((r) => setTimeout(r, 500));
+const tabId = await worker.evaluate(async (url) => (await chrome.tabs.query({ url }))[0]?.id, page.url());
 
-  const popup = await context.newPage();
-  await popup.emulateMedia({ colorScheme: scheme });
-  await popup.setViewportSize({ width: 360, height: 760 });
-  await popup.goto(`chrome-extension://${id}/ui/popup.html?tabId=${tabId}`);
-  await popup.waitForSelector('.site-name');
-  await popup.screenshot({ path: join(OUT, `popup-${scheme}.png`), fullPage: true });
-  await popup.close();
-  await page.close();
+const popup = await context.newPage();
+await popup.setViewportSize({ width: 360, height: 760 });
+await popup.goto(`chrome-extension://${id}/ui/popup.html?tabId=${tabId}`);
+await popup.waitForSelector('.site-name');
+await popup.screenshot({ path: join(OUT, 'popup.png'), fullPage: true });
+await popup.close();
+await page.close();
 
-  const dash = await context.newPage();
-  await dash.emulateMedia({ colorScheme: scheme });
-  await dash.setViewportSize({ width: 1180, height: 760 });
-  for (const section of ['overview', 'protection', 'lists', 'trackers']) {
-    await dash.goto(`chrome-extension://${id}/ui/dashboard.html#${section}`);
-    await dash.waitForSelector('main h1');
-    await new Promise((r) => setTimeout(r, 300));
-    await dash.screenshot({ path: join(OUT, `dashboard-${section}-${scheme}.png`) });
-  }
-  await dash.close();
+const dash = await context.newPage();
+await dash.setViewportSize({ width: 1180, height: 760 });
+for (const section of ['overview', 'protection', 'lists', 'trackers']) {
+  await dash.goto(`chrome-extension://${id}/ui/dashboard.html#${section}`);
+  await dash.waitForSelector('main h1');
+  await new Promise((r) => setTimeout(r, 300));
+  await dash.screenshot({ path: join(OUT, `dashboard-${section}.png`) });
 }
+await dash.close();
 
 const onboarding = await context.newPage();
 await onboarding.setViewportSize({ width: 1180, height: 900 });

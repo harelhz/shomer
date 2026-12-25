@@ -1,49 +1,30 @@
-/* Shomer design tokens. Light by default, dark when the OS asks for it. */
+/* Shomer design tokens: true black, whatever the OS theme. */
 :root {
-  color-scheme: light dark;
-  --bg: #f8fafc;
-  --surface: #ffffff;
-  --surface-2: #f1f5f9;
-  --border: #e2e8f0;
-  --text: #0f172a;
-  --text-2: #475569;
-  --text-3: #94a3b8;
-  --accent: #2563eb;
-  --accent-2: #1d4ed8;
-  --accent-soft: #dbeafe;
-  --good: #16a34a;
-  --good-soft: #dcfce7;
-  --warn: #d97706;
-  --warn-soft: #fef3c7;
-  --bad: #dc2626;
-  --bad-soft: #fee2e2;
+  color-scheme: dark;
+  --bg: #000000;
+  --surface: #0a0a0a;
+  --surface-2: #171717;
+  --border: #262626;
+  --text: #f5f5f5;
+  --text-2: #a3a3a3;
+  --text-3: #8a8a8a;
+  /* Background of buttons and switches; carries white text. */
+  --accent: #2f6fed;
+  --accent-hover: #1f5bd6;
+  /* Links and other text. */
+  --accent-2: #7aa7ff;
+  --accent-soft: #0c1a38;
+  --good: #22c55e;
+  --good-soft: #052410;
+  --warn: #f59e0b;
+  --warn-soft: #2b1703;
+  --bad: #f87171;
+  --bad-soft: #330a0a;
   --radius: 12px;
   --radius-sm: 8px;
-  --shadow: 0 1px 2px rgb(15 23 42 / 6%), 0 4px 16px rgb(15 23 42 / 6%);
+  --shadow: none;
   --font: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans Hebrew', Arial, sans-serif;
   --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0b1120;
-    --surface: #111827;
-    --surface-2: #1f2937;
-    --border: #1f2a3c;
-    --text: #e5e7eb;
-    --text-2: #9ca3af;
-    --text-3: #6b7280;
-    --accent: #3b82f6;
-    --accent-2: #60a5fa;
-    --accent-soft: #172554;
-    --good: #22c55e;
-    --good-soft: #052e16;
-    --warn: #f59e0b;
-    --warn-soft: #422006;
-    --bad: #f87171;
-    --bad-soft: #450a0a;
-    --shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 4px 16px rgb(0 0 0 / 25%);
-  }
 }
 
 * {
@@ -59,7 +40,7 @@ body {
 }
 
 a {
-  color: var(--accent);
+  color: var(--accent-2);
 }
 
 button,
@@ -106,7 +87,7 @@ button {
 }
 
 .btn.primary:hover {
-  background: var(--accent-2);
+  background: var(--accent-hover);
 }
 
 .btn.danger {
@@ -138,7 +119,7 @@ button {
 .switch span {
   position: absolute;
   inset: 0;
-  background: var(--text-3);
+  background: #404040;
   border-radius: 999px;
   transition: background 150ms;
   pointer-events: none;
@@ -191,7 +172,7 @@ button {
 }
 
 .seg button[aria-pressed='true'] {
-  background: var(--surface);
+  background: #2e2e2e;
   color: var(--text);
   font-weight: 600;
 }
@@ -255,8 +236,9 @@ button {
   left: 50%;
   bottom: 20px;
   transform: translateX(-50%);
-  background: var(--text);
-  color: var(--bg);
+  background: var(--surface-2);
+  border: 1px solid #404040;
+  color: var(--text);
   padding: 8px 14px;
   border-radius: var(--radius-sm);
   font-size: 13px;

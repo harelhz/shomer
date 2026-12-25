@@ -6,7 +6,7 @@
  */
 import { MAX_REGEX_RULES_PER_RULESET } from '../constants';
 import type { DnrRuleDraft } from '../dnr-types';
-import { canonicalScriptletName } from '../../scriptlets/names';
+import { canonicalScriptletName, isTrustedScriptlet } from '../../scriptlets/names';
 import {
   addCosmeticFilter,
   addScriptletFilter,
@@ -17,15 +17,21 @@ import {
   type CosmeticBundle,
   type ScriptletBundle,
 } from './cosmetic';
-import { convertHostsEntry, convertNetworkFilter, optimizeRules } from './dnr';
+import { convertHostsEntry, convertNetworkFilter, optimizeRules, type ConvertOptions } from './dnr';
 import { badfilterKey, parseFilter, type NetworkFilter, type ParseOptions } from './parser';
 
-export interface CompileOptions extends ParseOptions {
-  priorityOffset?: number;
+export interface CompileOptions extends ParseOptions, ConvertOptions {
   /** Keep every unsupported line (for the "My filters" editor). */
   collectUnsupported?: boolean;
   /** Whether `##+js()` scriptlets are allowed (they aren't in "My filters"). */
   allowScriptlets?: boolean;
+  /**
+   * Whether the list may use `trusted-*` scriptlets, which can write arbitrary
+   * values into pages. Only for lists maintained by the uBlock Origin team.
+   */
+  trusted?: boolean;
+  /** `badfilterKey`s cancelled by other lists. */
+  badfilters?: ReadonlySet<string>;
 }
 
 export interface CompileStats {
@@ -42,6 +48,8 @@ export interface CompiledList {
   rules: DnrRuleDraft[];
   cosmetic: CosmeticBundle;
   scriptlets: ScriptletBundle;
+  /** `$popup` filters, as source lines; matched by the background (see popup.ts). */
+  popups: string[];
   stats: CompileStats;
   unsupportedLines: { line: number; text: string; reason: string }[];
 }
@@ -54,6 +62,51 @@ function exceptionHosts(f: NetworkFilter): string[] {
   if (m?.[1]) return [m[1].toLowerCase()];
   if (f.pattern === '' || f.pattern === '*') return f.domains.include;
   return [];
+}
+
+/** What one list needs to know about the others. */
+export interface ListFacts {
+  /** `badfilterKey`s of the filters cancelled with `$badfilter`. */
+  badfilters: Set<string>;
+  /** Hostnames blocked outright. */
+  blockedHosts: Set<string>;
+  /** Patterns of the other blocking filters. */
+  blockedPatterns: Set<string>;
+}
+
+const BLOCKED_HOST_RE = /^\|\|([a-z0-9_.-]+)\^?$/i;
+const PATTERN_HOST_RE = /^\|\|([a-z0-9_-]+(?:\.[a-z0-9_-]+)+)/i;
+
+export function collectFacts(
+  text: string,
+  options: ParseOptions = {},
+  facts: ListFacts = { badfilters: new Set(), blockedHosts: new Set(), blockedPatterns: new Set() },
+): ListFacts {
+  for (const line of text.split(/\r?\n/)) {
+    if (line.includes('##') || line.includes('#@#')) continue;
+    const parsed = parseFilter(line, options);
+    if (parsed?.kind === 'hosts') facts.blockedHosts.add(parsed.domain);
+    if (parsed?.kind !== 'network') continue;
+    if (parsed.badfilter) facts.badfilters.add(badfilterKey(parsed.raw));
+    else if (!parsed.exception && !parsed.redirectRule && parsed.removeparam === null && parsed.regex === null) {
+      const host = BLOCKED_HOST_RE.exec(parsed.pattern)?.[1];
+      // `||example.com^$popup` or `$domain=…` don't block the host everywhere.
+      if (host && parsed.domains.include.length === 0) facts.blockedHosts.add(host.toLowerCase());
+      else if (parsed.pattern !== '') facts.blockedPatterns.add(parsed.pattern);
+    }
+  }
+  return facts;
+}
+
+/** Whether something in `facts` blocks (at least part of) what `pattern` matches. */
+export function isBlockedIn(facts: ListFacts, pattern: string): boolean {
+  if (facts.blockedPatterns.has(pattern)) return true;
+  let host = PATTERN_HOST_RE.exec(pattern)?.[1]?.toLowerCase() ?? '';
+  while (host.includes('.')) {
+    if (facts.blockedHosts.has(host)) return true;
+    host = host.slice(host.indexOf('.') + 1);
+  }
+  return false;
 }
 
 export function compileFilterList(text: string, options: CompileOptions = {}): CompiledList {
@@ -70,6 +123,7 @@ export function compileFilterList(text: string, options: CompileOptions = {}): C
   const unsupportedLines: CompiledList['unsupportedLines'] = [];
   const cosmetic = emptyCosmeticBundle();
   const scriptlets = emptyScriptletBundle();
+  const popups: string[] = [];
   const drafts: DnrRuleDraft[] = [];
   const allowScriptlets = options.allowScriptlets ?? true;
   let regexRules = 0;
@@ -81,14 +135,9 @@ export function compileFilterList(text: string, options: CompileOptions = {}): C
     if (options.collectUnsupported) unsupportedLines.push({ line: lineNo, text: raw, reason });
   };
 
-  // Pass 1: $badfilter lines cancel matching filters, wherever they appear.
-  const badfilters = new Set<string>();
-  for (const line of lines) {
-    if (line.includes('badfilter')) {
-      const parsed = parseFilter(line, options);
-      if (parsed?.kind === 'network' && parsed.badfilter) badfilters.add(badfilterKey(parsed.raw));
-    }
-  }
+  // $badfilter lines cancel matching filters, wherever they appear.
+  const { badfilters } = collectFacts(text, options);
+  const isCancelled = (key: string) => badfilters.has(key) || options.badfilters?.has(key) === true;
 
   lines.forEach((line, index) => {
     const lineNo = index + 1;
@@ -102,6 +151,7 @@ export function compileFilterList(text: string, options: CompileOptions = {}): C
         return;
 
       case 'hosts': {
+        if (isCancelled(`||${parsed.domain}^`)) return;
         const result = convertHostsEntry(parsed, options);
         if (result.ok === true) {
           drafts.push(result.rule);
@@ -114,7 +164,10 @@ export function compileFilterList(text: string, options: CompileOptions = {}): C
 
       case 'network': {
         if (parsed.badfilter) return;
-        if (badfilters.has(badfilterKey(parsed.raw))) return;
+        if (isCancelled(badfilterKey(parsed.raw))) return;
+
+        const isPopup = parsed.types?.some((t) => t === 'popup' || t === 'all') === true;
+        if (isPopup) popups.push(parsed.raw);
 
         if (
           parsed.exception &&
@@ -135,7 +188,8 @@ export function compileFilterList(text: string, options: CompileOptions = {}): C
           return;
         }
         if (result.ok === false) {
-          reject(lineNo, parsed.raw, result.reason);
+          if (isPopup) stats.network++;
+          else reject(lineNo, parsed.raw, result.reason);
           return;
         }
         if (result.rule.condition.regexFilter !== undefined) {
@@ -165,6 +219,10 @@ export function compileFilterList(text: string, options: CompileOptions = {}): C
           reject(lineNo, parsed.raw, `scriptlet:${parsed.name}`);
           return;
         }
+        if (!options.trusted && !parsed.exception && isTrustedScriptlet(parsed.name)) {
+          reject(lineNo, parsed.raw, 'untrusted-list');
+          return;
+        }
         addScriptletFilter(scriptlets, parsed, name);
         stats.scriptlets++;
         return;
@@ -178,6 +236,7 @@ export function compileFilterList(text: string, options: CompileOptions = {}): C
     rules,
     cosmetic: finalizeCosmeticBundle(cosmetic),
     scriptlets: finalizeScriptletBundle(scriptlets),
+    popups: [...new Set(popups)],
     stats,
     unsupportedLines,
   };

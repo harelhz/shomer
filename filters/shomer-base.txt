@@ -83,7 +83,9 @@
 ! ---------------------------------------------------------------------------
 ! Social tracking pixels (widgets stay usable on their own sites)
 ! ---------------------------------------------------------------------------
-||connect.facebook.net^$third-party
+! Only the pixel: sdk.js is also what makes "Log in with Facebook" work.
+||connect.facebook.net/signals/$third-party
+||connect.facebook.net^*/fbevents.js$third-party
 ||facebook.com/tr^$third-party
 ||ads-twitter.com^
 ||analytics.twitter.com^

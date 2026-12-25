@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] — 2026-12-25
+
+### Added
+
+- **Video ads on YouTube**: ad data is removed from the player before it starts. Checked against live YouTube pages.
+- **Pop-up blocker**: tabs opened by a page are closed when they lead to an address in a `$popup` filter.
+- uBlock Origin's remaining default lists (Quick fixes, Unbreak, Badware risks) and the URLhaus malicious-URL list, plus an optional Annoyances list.
+- **Regional lists** for Hebrew, Arabic, German, French, Polish and Chinese, turned on automatically by browser language or time zone.
+- 48 more scriptlets (84 in total), including JSONPath-based ones that edit `fetch` and XHR responses.
+- Filter syntax: `!#include`, `!#if`, `$csp`, `$permissions`, `$redirect-rule`, `$popup`, entities (`example.*`) in `domain=`, `$badfilter` across lists.
+- `scripts/benchmark.ts` compares network blocking with uBlock Origin's own engine.
+
+### Changed
+
+- The interface is black, whatever the system theme.
+- Rulesets are compiled separately for Chrome and Firefox, so Firefox keeps regex filters that Chrome can't run.
+- Changing a setting only sends the browser what changed.
+
+### Fixed
+
+- Large parts of uBlock's lists were silently skipped, because included files weren't downloaded.
+- Several scriptlets watching the same object overwrote each other.
+- Scriptlet filters for `example.*` never ran.
+- "Log in with Facebook" was blocked on other sites.
+- Fixes that uBlock's lists make to other lists were ignored, which broke some sites.
+
 ## [1.0.1] — 2026-10-25
 
 ### Changed

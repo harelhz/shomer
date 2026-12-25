@@ -17,10 +17,15 @@ export interface BuildMeta {
   version: string;
   builtAt: string;
   lists: Record<string, ListMeta>;
-  /** list id → registered scriptlet file and the hostnames it applies to. */
-  scriptlets: Record<string, { file: string; matches: string[] }>;
+  /**
+   * list id → its scriptlet files: one for the hostnames in `matches`, and one
+   * for entities and other patterns, which has to be registered everywhere.
+   */
+  scriptlets: Record<string, { exact?: { file: string; matches: string[] }; pattern?: { file: string } }>;
   /** list ids that ship a cosmetic bundle. */
   cosmetic: string[];
+  /** list ids that ship pop-up filters. */
+  popups: string[];
 }
 
 let metaPromise: Promise<BuildMeta> | null = null;
@@ -28,7 +33,14 @@ let metaPromise: Promise<BuildMeta> | null = null;
 export function buildMeta(): Promise<BuildMeta> {
   metaPromise ??= fetch(chrome.runtime.getURL('rulesets/meta.json'))
     .then((r) => r.json() as Promise<BuildMeta>)
-    .catch(() => ({ version: __VERSION__, builtAt: __BUILD_TIME__, lists: {}, scriptlets: {}, cosmetic: [] }));
+    .catch(() => ({
+      version: __VERSION__,
+      builtAt: __BUILD_TIME__,
+      lists: {},
+      scriptlets: {},
+      cosmetic: [],
+      popups: [],
+    }));
   return metaPromise;
 }
 

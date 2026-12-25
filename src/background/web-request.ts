@@ -5,6 +5,7 @@
 import { hostnameOf } from '../shared/util';
 import { updateBadgeSoon } from './badge';
 import { noteTracking } from './learning';
+import { checkPopup } from './popups';
 import { psl, saveStatsSoon, state } from './state';
 import { getTab, recordBlocked, recordRequest, resetTab } from './tabs';
 import { hasIdentifyingCookie, isIdentifyingValue, isSameParty, setCookieValue } from './tracker-logic';
@@ -45,6 +46,7 @@ export function installWebRequestObservers(): void {
   chrome.webRequest.onBeforeRequest.addListener((details) => {
     if (details.tabId < 0) return;
     if (details.type === 'main_frame') {
+      void checkPopup(details.tabId, details.url);
       const host = hostnameOf(details.url);
       resetTab(details.tabId, details.url, host, psl.getDomain(host));
       updateBadgeSoon(details.tabId);

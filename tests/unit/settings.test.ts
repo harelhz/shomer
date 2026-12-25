@@ -14,6 +14,15 @@ describe('sanitizeSettings', () => {
     expect(sanitizeSettings([1, 2])).toEqual(defaultSettings());
   });
 
+  it('switches regional lists on by language or time zone, but respects a stored choice', () => {
+    const en = { languages: ['en-US'], timeZone: 'America/New_York' };
+    expect(sanitizeSettings(undefined, en).rulesets['region-he']).toBe(false);
+    expect(sanitizeSettings(undefined, { ...en, languages: ['en', 'he-IL'] }).rulesets['region-he']).toBe(true);
+    const israel = { ...en, timeZone: 'Asia/Jerusalem' };
+    expect(sanitizeSettings({}, israel).rulesets['region-he']).toBe(true);
+    expect(sanitizeSettings({ rulesets: { 'region-he': false } }, israel).rulesets['region-he']).toBe(false);
+  });
+
   it('keeps valid values and drops invalid ones', () => {
     const s = sanitizeSettings({
       modules: { adblock: false, trackers: 'yes', bogus: true },

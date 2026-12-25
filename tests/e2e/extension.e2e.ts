@@ -2,7 +2,7 @@
  * End-to-end tests: the built extension (dist/chrome) running in a real
  * Chromium, against the local test server. Run `npm run build:chrome` first.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,9 @@ import { chromium, type BrowserContext, type Page, type Worker } from 'playwrigh
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startServer, type TestServer } from './server';
 
-const EXTENSION = join(dirname(fileURLToPath(import.meta.url)), '../../dist/chrome');
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
+const EXTENSION = join(ROOT, 'dist/chrome');
+const LISTS = join(ROOT, '.cache/lists');
 
 let server: TestServer;
 let context: BrowserContext;
@@ -42,7 +44,8 @@ beforeAll(async () => {
   server = await startServer();
   profile = mkdtempSync(join(tmpdir(), 'shomer-e2e-'));
   context = await chromium.launchPersistentContext(profile, {
-    channel: 'chromium',
+    // SHOMER_CHROMIUM points at a browser other than the one Playwright downloads.
+    ...(process.env.SHOMER_CHROMIUM ? { executablePath: process.env.SHOMER_CHROMIUM } : { channel: 'chromium' }),
     headless: true,
     args: [
       `--disable-extensions-except=${EXTENSION}`,
@@ -101,6 +104,81 @@ describe('content blocking', () => {
     await page.waitForFunction(() => getComputedStyle(document.getElementById('ad3')!).display === 'none');
     await page.waitForFunction(() => getComputedStyle(document.getElementById('sponsored')!).display === 'none');
     expect(await page.evaluate(() => getComputedStyle(document.getElementById('organic')!).display)).toBe('block');
+    await page.close();
+    await send('filters:set', { text: '' });
+  });
+});
+
+/**
+ * Finds a real filter to test with. Hardcoding one would break the suite
+ * whenever the list authors drop it.
+ */
+function findFilter(pattern: RegExp): string[] {
+  for (const file of readdirSync(LISTS)) {
+    if (!file.startsWith('ublock-filters')) continue;
+    const match = pattern.exec(readFileSync(join(LISTS, file), 'utf8'));
+    if (match) return match.slice(1);
+  }
+  throw new Error(`No filter matches ${pattern}`);
+}
+
+/** Opens `https://host/` with the given HTML, without going through the test server. */
+async function openHtml(host: string, body: string): Promise<Page> {
+  const page = await context.newPage();
+  await page.route(`https://${host}/`, (route) => route.fulfill({ contentType: 'text/html', body }));
+  await page.goto(`https://${host}/`);
+  return page;
+}
+
+describe('scriptlets', () => {
+  it('removes ad data from JSON before the page sees it', async () => {
+    const [host = '', key = ''] = findFilter(/^([a-z0-9-]+\.[a-z]+)##\+js\(json-prune, ([a-zA-Z]+)\)$/m);
+    const json = JSON.stringify({ [key]: ['ad'], video: 'cat' });
+    const page = await openHtml(host, `<script>window.parsed = JSON.parse(${JSON.stringify(json)})</script>`);
+    expect(await page.evaluate(() => (window as unknown as { parsed: unknown }).parsed)).toEqual({ video: 'cat' });
+    await page.close();
+  });
+
+  it('applies filters for a name under any public suffix', async () => {
+    const [name = '', key = ''] = findFilter(/^([a-z0-9-]+)\.\*##\+js\(set, ([a-zA-Z]+), true\)$/m);
+    const page = await openHtml(`${name}.co.uk`, `<script>window.early = window[${JSON.stringify(key)}]</script>`);
+    expect(await page.evaluate(() => (window as unknown as { early: unknown }).early)).toBe(true);
+    await page.close();
+  });
+
+  it('stops inline scripts by their content', async () => {
+    const [host = '', text = ''] = findFilter(/^([a-z0-9-]+\.[a-z]+)##\+js\(rmnt, script, ([a-zA-Z]+)\)$/m);
+    const page = await openHtml(host, `<script>window.bad = '${text}'</script><script>window.good = 1</script>`);
+    const seen = await page.evaluate(() => {
+      const { bad, good } = window as unknown as { bad?: string; good?: number };
+      return { bad, good };
+    });
+    expect(seen).toEqual({ bad: undefined, good: 1 });
+    await page.close();
+  });
+});
+
+describe('pop-ups', () => {
+  it('closes ad pop-ups and leaves others open', async () => {
+    await send('filters:set', { text: '||popunder.test^$popup' });
+    const page = await open('news.test', '/index.html');
+    const popup = async (host: string) => {
+      await page.evaluate(
+        (url) => {
+          document.body.innerHTML = '<button style="position:fixed;inset:0">Play</button>';
+          document.querySelector('button')?.addEventListener('click', () => window.open(url));
+        },
+        server.url(host, '/index.html'),
+      );
+      const [opened] = await Promise.all([context.waitForEvent('page'), page.mouse.click(100, 100)]);
+      return opened;
+    };
+    const ad = await popup('popunder.test');
+    await expect.poll(() => ad.isClosed(), { timeout: 5000 }).toBe(true);
+    const wanted = await popup('friend.test');
+    await sleep(1000);
+    expect(wanted.isClosed()).toBe(false);
+    await wanted.close();
     await page.close();
     await send('filters:set', { text: '' });
   });
@@ -276,7 +354,10 @@ describe('element picker', () => {
 describe('per-site controls', () => {
   it('allowlisting a site turns blocking off there', async () => {
     await send('site:allowlist', { site: 'trusted.test', value: true });
-    const page = await open('trusted.test', '/ads.html');
+    const page = await context.newPage();
+    // The browser insists on HTTPS for this host, which the test server doesn't speak, and retries for 20 s.
+    await page.route('**/analytics.js', (route) => route.abort());
+    await page.goto(server.url('trusted.test', '/ads.html'), { waitUntil: 'load' });
     const ran = await page.evaluate(() => (window as unknown as { __ran?: Record<string, boolean> }).__ran ?? {});
     expect(ran['pagead2.googlesyndication.com/pagead/js/adsbygoogle.js']).toBe(true);
     await page.close();

@@ -17,10 +17,17 @@ import {
   type Response,
   type ThirdPartyInfo,
 } from '../shared/messages';
-import { enabledRulesetIds, isModuleActive, isValidDomain, sanitizeSettings, type Settings } from '../shared/settings';
+import {
+  browserLocale,
+  enabledRulesetIds,
+  isModuleActive,
+  isValidDomain,
+  sanitizeSettings,
+  type Settings,
+} from '../shared/settings';
 import { hostnameOf, isWebUrl } from '../shared/util';
 import { applyAll, compileCustomFilters, dynamicRuleCount } from './apply';
-import { buildCss, injectCss, queryFrame, queryTokens } from './cosmetics';
+import { buildCss, injectCss, queryFrame, queryTokens, type FrameLocation } from './cosmetics';
 import { effectiveAction, noteTracking } from './learning';
 import { buildMeta } from './rulesets';
 import { psl, ready, saveSettings, saveStatsSoon, state } from './state';
@@ -35,13 +42,23 @@ const STRONG_FP_APIS = new Set(['canvas-text', 'webgl-renderer', 'audio', 'font-
 
 const INACTIVE: ContentInitResponse = { active: false, cosmetic: false, generic: false, procedural: [], cookies: null };
 
-function frameContext(sender: Sender): { tabId: number; frameId: number; host: string; site: string } | null {
+interface FrameContext {
+  tabId: number;
+  frameId: number;
+  host: string;
+  site: string;
+  location: FrameLocation;
+}
+
+function frameContext(sender: Sender): FrameContext | null {
   const tabId = sender.tab?.id;
   if (tabId === undefined) return null;
   const host = hostnameOf(sender.url) || hostnameOf(sender.origin) || hostnameOf(sender.tab?.url);
   const topHost = hostnameOf(sender.tab?.url) || host;
   if (!host) return null;
-  return { tabId, frameId: sender.frameId ?? 0, host, site: psl.getDomain(topHost) };
+  const pathname = /^https?:\/\/[^/]+(\/[^?#]*)/.exec(sender.url ?? '')?.[1] ?? '/';
+  const location = { hostname: host, pathname, topHostname: topHost };
+  return { tabId, frameId: sender.frameId ?? 0, host, site: psl.getDomain(topHost), location };
 }
 
 async function updateSettings(mutate: (s: Settings) => void): Promise<Settings> {
@@ -124,7 +141,7 @@ const handlers: { [K in MessageType]: Handler<K> } = {
     let procedural: string[] = [];
     let generic = false;
     if (cosmetic) {
-      const result = await queryFrame(settings, ctx.host);
+      const result = await queryFrame(settings, ctx.location);
       css = buildCss(result.selectors);
       procedural = result.procedural;
       generic = result.generic;
@@ -138,7 +155,7 @@ const handlers: { [K in MessageType]: Handler<K> } = {
     const ctx = frameContext(sender);
     if (!ctx || !Array.isArray(msg.tokens) || !isModuleActive(state.settings, ctx.site, 'adblock')) return;
     const tokens = msg.tokens.filter((t) => typeof t === 'string' && t.length < 256).slice(0, 5000);
-    const selectors = await queryTokens(state.settings, ctx.host, tokens);
+    const selectors = await queryTokens(state.settings, ctx.location, tokens);
     await injectCss(ctx.tabId, ctx.frameId, buildCss(selectors));
   },
 
@@ -316,7 +333,7 @@ const handlers: { [K in MessageType]: Handler<K> } = {
     if (!data || data.app !== 'shomer' || typeof data.settings !== 'object') {
       return { ok: false, error: 'This file is not a Shomer backup.' };
     }
-    await saveSettings(sanitizeSettings(data.settings));
+    await saveSettings(sanitizeSettings(data.settings, browserLocale()));
     if (data.trackers) {
       state.trackers = sanitizeTrackerDb(data.trackers);
       await chrome.storage.local.set({ trackers: state.trackers });
