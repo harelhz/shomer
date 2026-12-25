@@ -128,6 +128,8 @@ npm run test:e2e       # end-to-end tests in Chromium (run build:chrome first)
 npm run package        # zip dist/* into artifacts/ for the stores
 ```
 
+Fresh filter lists are tested and released automatically every week; see [docs/RELEASING.md](docs/RELEASING.md).
+
 The end-to-end suite starts Chromium with `--host-resolver-rules=MAP * 127.0.0.1`, so _every_ hostname — including real ad domains — resolves to a local test server. That lets the real compiled filter lists, cookie rules and tracker learning be tested offline and deterministically.
 
 ### Project layout

@@ -29,6 +29,7 @@
     "build:firefox": "tsx scripts/build.ts --browser firefox",
     "build:dev": "tsx scripts/build.ts --dev",
     "package": "tsx scripts/package.ts",
+    "package:source": "tsx scripts/package-source.ts",
     "icons": "tsx scripts/render-icons.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
