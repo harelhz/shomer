@@ -17,6 +17,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { BuildMeta } from '../src/background/rulesets';
 import { MAX_REGEX_RULES_PER_RULESET, PRIORITY, RULESETS } from '../src/shared/constants';
@@ -43,6 +44,9 @@ const CACHE = join(ROOT, '.cache', 'lists');
 const BUILD = join(ROOT, 'build');
 const MAX_CACHE_AGE_MS = 24 * 60 * 60 * 1000;
 
+/** Servers have short outages, and one missing list fails the whole build. */
+const RETRY_WAITS_MS = [0, 5_000, 20_000, 60_000];
+
 /** Chrome guarantees every extension this many enabled static rules. */
 const GUARANTEED_STATIC_RULES = 30_000;
 
@@ -62,17 +66,23 @@ async function download(id: string, urls: string[]): Promise<string> {
     if (existsSync(cached)) return readFileSync(cached, 'utf8');
     if (offline) throw new Error(`No cached copy of ${id} (offline mode)`);
   }
-  for (const url of urls) {
-    try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const text = await response.text();
-      if (text.length < 100) throw new Error('suspiciously short response');
-      writeFileSync(cached, text);
-      log(`  ↓ ${id} ← ${url} (${(text.length / 1024).toFixed(0)} KiB)`);
-      return text;
-    } catch (error) {
-      log(`  ! ${id}: ${url} failed (${error instanceof Error ? error.message : String(error)})`);
+  for (const wait of RETRY_WAITS_MS) {
+    if (wait > 0) {
+      log(`  … ${id}: trying again in ${wait / 1000} s`);
+      await sleep(wait);
+    }
+    for (const url of urls) {
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const text = await response.text();
+        if (text.length < 100) throw new Error('suspiciously short response');
+        writeFileSync(cached, text);
+        log(`  ↓ ${id} ← ${url} (${(text.length / 1024).toFixed(0)} KiB)`);
+        return text;
+      } catch (error) {
+        log(`  ! ${id}: ${url} failed (${error instanceof Error ? error.message : String(error)})`);
+      }
     }
   }
   if (existsSync(cached)) {

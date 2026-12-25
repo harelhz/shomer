@@ -1,0 +1,94 @@
+name: Update filter lists
+
+# Releases a new patch version with fresh filter lists, then opens an issue
+# with the steps for uploading it to the stores. See docs/RELEASING.md.
+
+on:
+  schedule:
+    - cron: '23 5 * * 0' # Sundays, 05:23 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and test only, without releasing anything
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency: update-lists
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  OWNER: ${{ github.repository_owner }}
+
+jobs:
+  update:
+    # Not in forks.
+    if: github.repository == 'harelhz/shomer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - name: Raise the version
+        run: echo "VERSION=$(npx tsx scripts/prepare-list-update.ts)" >> "$GITHUB_ENV"
+      - name: Download and compile the lists
+        run: npm run lists:refresh
+      - name: Compare with the last release
+        run: |
+          gh release download --pattern 'shomer-chrome-*.zip' --output "$RUNNER_TEMP/last.zip"
+          unzip -p "$RUNNER_TEMP/last.zip" rulesets/meta.json > "$RUNNER_TEMP/last-meta.json"
+          npx tsx scripts/check-lists.ts "$RUNNER_TEMP/last-meta.json"
+      - run: npm run check
+      - run: npm run format:check
+      - run: npm run build:reproducible
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+      - name: Validate the Firefox build
+        run: npx --yes web-ext@8 lint --source-dir dist/firefox
+      - run: npm run package:source
+      - name: Rebuild from the source package
+        run: scripts/verify-source.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: shomer-extensions
+          path: artifacts/*.zip
+          if-no-files-found: error
+
+      - name: Commit and release
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "Update filter lists ($VERSION)" package.json package-lock.json CHANGELOG.md
+          git push origin HEAD:main
+          npx tsx scripts/release-notes.ts > "$RUNNER_TEMP/notes.md"
+          gh release create "v$VERSION" artifacts/*.zip --target "$(git rev-parse HEAD)" \
+            --title "Shomer v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+      - name: Open an issue with the upload steps
+        if: ${{ !inputs.dry_run }}
+        run: |
+          gh label create store-upload --force --color 2f6fed --description 'A new version to upload to the stores'
+          sed "s/{{VERSION}}/$VERSION/g" .github/store-upload.md > "$RUNNER_TEMP/issue.md"
+          old=$(gh issue list --label store-upload --state open --json number --jq '.[].number')
+          gh issue create --title "Upload Shomer $VERSION to the stores" --label store-upload \
+            --assignee "$OWNER" --body-file "$RUNNER_TEMP/issue.md"
+          for number in $old; do
+            gh issue close "$number" --comment "Replaced by $VERSION, which includes everything in this one."
+          done
+
+      - name: Report a failure
+        if: ${{ failure() && !inputs.dry_run }}
+        run: |
+          gh label create list-update-failed --force --color d73a4a --description 'The automatic filter list update failed'
+          open=$(gh issue list --label list-update-failed --state open --json number --jq length)
+          if [ "$open" = 0 ]; then
+            gh issue create --title 'The automatic filter list update failed' --label list-update-failed --assignee "$OWNER" \
+              --body "The [last run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) failed. The version in the stores isn't affected. It tries again next Sunday, or you can press **Run workflow** on the [workflow's page]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/update-lists.yml). If it keeps failing, the lists or the code need a fix."
+          fi
