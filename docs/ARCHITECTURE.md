@@ -137,7 +137,7 @@ DNR can't tell a pop-up from a normal navigation, so `background/popups.ts` hand
 Scriptlets must run before any page script, in the page's own JavaScript world. Messaging the background on page load is too late, and MV3 forbids injecting code strings. So:
 
 1. At build time, each list's scriptlet filters are compiled into a table `hostname → [[name, ...args]]` plus exceptions.
-2. `build.ts` bundles `scriptlets/runtime.ts` once per list with that table inlined.
+2. `build.ts` bundles `scriptlets/runtime.ts` once per list with that table included, one filter or site per line.
 3. The background registers each bundle with `scripting.registerContentScripts({ world: 'MAIN', runAt: 'document_start' })`, matching only the hostnames in its table (about 27,000 patterns in total). Filters that match patterns cannot express (`example.*`, regexes) go into a second, much smaller bundle that runs everywhere and checks the hostname itself. Per-site switches become `excludeMatches`.
 
 The library implements 84 scriptlets with uBO's names and argument conventions (`set-constant`, `abort-on-property-read`, `abort-current-script`, `json-prune`, `prevent-fetch`, `trusted-click-element`, …). Built-ins are captured at load time so a page can't sabotage a scriptlet later by monkey-patching `RegExp.prototype.test`. Cookie and storage scriptlets only write values from a short safe list (`accepted`, `false`, small integers…), unless they're `trusted-*` ones from the bundled lists, so a filter can't plant an identifier in a site's storage.

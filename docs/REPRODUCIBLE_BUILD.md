@@ -1,6 +1,6 @@
 # Reproducible build (for add-on store reviewers)
 
-Shomer's JavaScript is bundled and minified with esbuild, and its filter lists are compiled at build time. The source package submitted to addons.mozilla.org contains everything needed to rebuild the uploaded file byte for byte, including a snapshot of the filter lists used (`.cache/lists/`), so no network access is needed apart from `npm ci`.
+Shomer's JavaScript is bundled (but not minified) with esbuild, and its filter lists are compiled at build time. The source package submitted to addons.mozilla.org contains everything needed to rebuild the uploaded file byte for byte, including a snapshot of the filter lists used (`.cache/lists/`), so no network access is needed apart from `npm ci`.
 
 ## Requirements
 

@@ -12,7 +12,7 @@ Requirements: Node.js 20+ (see `.nvmrc`), and Chromium for the end-to-end tests 
 
 ```bash
 npm ci
-npm run build:dev      # unminified build with sourcemaps → dist/chrome, dist/firefox
+npm run build:dev      # build with sourcemaps → dist/chrome, dist/firefox
 npm run check          # typecheck + lint + unit tests
 npm run build:chrome && npm run test:e2e
 ```
