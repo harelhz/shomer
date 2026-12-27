@@ -9,10 +9,11 @@
  * a page nothing applies to only pays for a few string searches.
  */
 import { regexDomainMatches, type ScriptletBundle } from './cosmetic';
+import { originalArgument, readableArgument, type Argument } from './encoded-text';
 
 export interface PackedScriptlets {
   /** Every distinct `[name, ...args]`. */
-  invocations: string[][];
+  invocations: Argument[][];
   /** hostname key → indexes into `invocations`. */
   hosts: Record<string, number[]>;
   /** hostname key → indexes that must not run there; `-1` means all of them. */
@@ -28,6 +29,13 @@ export interface SplitScriptlets {
 
 const isPlainHost = (key: string) => !key.endsWith('.*') && !key.endsWith('>>') && !key.startsWith('/');
 
+function readable(argument: string): Argument {
+  const result = readableArgument(argument);
+  // The compiler rejects these filters.
+  if (result === null) throw new Error(`Encoded text in a scriptlet: ${argument}`);
+  return result;
+}
+
 function pack(bundle: ScriptletBundle, hosts: string[]): PackedScriptlets | null {
   if (hosts.length === 0) return null;
   const packed: PackedScriptlets = { invocations: [], hosts: {}, exceptions: {} };
@@ -37,7 +45,7 @@ function pack(bundle: ScriptletBundle, hosts: string[]): PackedScriptlets | null
       const key = JSON.stringify(invocation);
       let id = ids.get(key);
       if (id === undefined) {
-        id = packed.invocations.push(invocation) - 1;
+        id = packed.invocations.push(invocation.map(readable)) - 1;
         ids.set(key, id);
       }
       return id;
@@ -94,5 +102,7 @@ export function selectInvocations(data: PackedScriptlets, keys: readonly string[
   const excluded = new Set(keys.flatMap((k) => data.exceptions[k] ?? []));
   if (excluded.has(-1)) return [];
   const selected = new Set(keys.flatMap((k) => data.hosts[k] ?? []));
-  return [...selected].filter((id) => !excluded.has(id)).flatMap((id) => [data.invocations[id] ?? []]);
+  return [...selected]
+    .filter((id) => !excluded.has(id))
+    .map((id) => (data.invocations[id] ?? []).map(originalArgument));
 }

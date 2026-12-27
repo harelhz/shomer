@@ -17,6 +17,7 @@ import {
   type CosmeticBundle,
   type ScriptletBundle,
 } from './cosmetic';
+import { readableArgument } from './encoded-text';
 import { convertHostsEntry, convertNetworkFilter, optimizeRules, type ConvertOptions } from './dnr';
 import { badfilterKey, parseFilter, type NetworkFilter, type ParseOptions } from './parser';
 
@@ -221,6 +222,10 @@ export function compileFilterList(text: string, options: CompileOptions = {}): C
         }
         if (!options.trusted && !parsed.exception && isTrustedScriptlet(parsed.name)) {
           reject(lineNo, parsed.raw, 'untrusted-list');
+          return;
+        }
+        if (!parsed.exception && parsed.args.some((argument) => readableArgument(argument) === null)) {
+          reject(lineNo, parsed.raw, 'encoded-text');
           return;
         }
         addScriptletFilter(scriptlets, parsed, name);

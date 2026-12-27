@@ -6,13 +6,14 @@
  * Runs compile-lists.ts first if its output is missing.
  */
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import { RULESETS } from '../src/shared/constants';
 import { RESOURCES_DIR } from '../src/shared/filters/resources';
-import { joinKeys, type SplitScriptlets } from '../src/shared/filters/scriptlet-pack';
+import { findEncodedText } from '../src/shared/filters/encoded-text';
+import { joinKeys, type PackedScriptlets, type SplitScriptlets } from '../src/shared/filters/scriptlet-pack';
 import { buildDate } from './build-date';
 
 type Browser = 'chrome' | 'firefox';
@@ -95,10 +96,39 @@ function manifest(browser: Browser): Record<string, unknown> {
   };
 }
 
+/** A list's scriptlets as a module, laid out to be read: one filter or site per line. */
+function filterDataModule(data: PackedScriptlets, keys: string): string {
+  const lines = (values: string[]) => values.map((value) => `    ${value},\n`).join('');
+  const entries = (table: Record<string, number[]>) =>
+    lines(Object.entries(table).map(([host, ids]) => `${JSON.stringify(host)}: ${JSON.stringify(ids)}`));
+  return `export const filterKeys = [
+${lines(keys.split('\n').map((key) => JSON.stringify(key)))}].join('\\n');
+export const filterData = () => ({
+  invocations: [
+${lines(data.invocations.map((invocation) => JSON.stringify(invocation)))}  ],
+  hosts: {
+${entries(data.hosts)}  },
+  exceptions: {
+${entries(data.exceptions)}  },
+});
+`;
+}
+
+/** The stores reject code that people can't read, even inside a filter. */
+function checkReadable(out: string): void {
+  for (const file of readdirSync(out, { recursive: true, encoding: 'utf8' })) {
+    if (!file.endsWith('.js')) continue;
+    const found = findEncodedText(readFileSync(join(out, file), 'utf8'));
+    if (found !== null) throw new Error(`${file} contains encoded text: ${found}`);
+  }
+}
+
 async function bundle(browser: Browser, out: string): Promise<void> {
   const common: esbuild.BuildOptions = {
     bundle: true,
-    minify: !dev,
+    // Not minified, and with letters instead of \\u codes, so that store reviewers
+    // and anyone else can read what they install.
+    charset: 'utf8',
     sourcemap: dev ? 'inline' : false,
     target: browser === 'chrome' ? 'chrome121' : 'firefox128',
     legalComments: 'none',
@@ -150,11 +180,22 @@ async function bundle(browser: Browser, out: string): Promise<void> {
         format: 'iife',
         entryPoints: [join(src, 'scriptlets/runtime.ts')],
         outfile: join(out, 'scriptlets', file),
-        define: {
-          ...common.define,
-          __SCRIPTLET_DATA__: JSON.stringify(JSON.stringify(data)),
-          __SCRIPTLET_KEYS__: JSON.stringify(keys),
+        banner: {
+          js: `// Scriptlets for the filter list "${id}": what each filter does (from src/scriptlets/library.ts),
+// then the list's filters and the sites they run on.
+// Source: https://github.com/harelhz/shomer`,
         },
+        plugins: [
+          {
+            name: 'filter-data',
+            setup(build) {
+              build.onResolve({ filter: /^filter-data$/ }, ({ path }) => ({ path, namespace: 'filter-data' }));
+              build.onLoad({ filter: /.*/, namespace: 'filter-data' }, () => ({
+                contents: filterDataModule(data, keys),
+              }));
+            },
+          },
+        ],
       });
     }
   }
@@ -183,6 +224,7 @@ async function main(): Promise<void> {
     mkdirSync(out, { recursive: true });
     await bundle(browser, out);
     copyStatic(browser, out);
+    checkReadable(out);
     writeFileSync(join(out, 'manifest.json'), `${JSON.stringify(manifest(browser), null, 2)}\n`);
     process.stdout.write(`Built dist/${browser}\n`);
   }
