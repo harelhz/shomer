@@ -2,7 +2,7 @@
 
 <img src="src/icons/icon-128.png" alt="" width="96" height="96">
 
-# Shomer · שומר
+# Shomer 
 
 **An all-in-one, open-source privacy shield for Chrome and Firefox.**
 Blocks ads and trackers, learns new trackers on its own, defeats browser fingerprinting, and rejects cookie banners — in one Manifest V3 extension.
